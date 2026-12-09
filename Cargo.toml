@@ -1,0 +1,46 @@
+[package]
+name = "plexus-credentials"
+description = "Credential kinds: each verifies what a client presents and answers the principal it proves. One feature a kind, none on by default."
+edition = "2024"
+version = "0.0.0"
+license = "MIT"
+publish = false
+
+[features]
+# One feature a kind; none on unless named. A kind's feature names only what
+# that kind needs, so a build with one holds nothing of another's.
+default = []
+# An agent's Ed25519 key proof naming the socket's address: `key:<hex>`.
+key = ["dep:ed25519-dalek", "dep:base64", "dep:serde", "dep:serde_json"]
+# An RS256 token of any OIDC issuer, with Auth0 and WorkOS as
+# configurations: `oidc:<provider>/<sub>`.
+oidc = ["dep:jsonwebtoken", "dep:reqwest", "dep:tokio", "dep:url", "dep:base64", "dep:serde", "dep:serde_json"]
+# A plexus-idp token: `idp:<uuid>`.
+idp = ["dep:jsonwebtoken", "dep:reqwest", "dep:tokio", "dep:url", "dep:base64", "dep:serde", "dep:serde_json"]
+# A NIP-98 event: `nostr:<hex>`.
+nostr = ["dep:nostr", "dep:base64", "dep:sha2", "dep:url"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+ed25519-dalek = { version = "2", optional = true, default-features = false, features = ["std", "zeroize"] }
+jsonwebtoken = { version = "9", optional = true, default-features = false }
+nostr = { version = "0.45", optional = true, default-features = false, features = ["std"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", optional = true, features = ["derive"] }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+tokio = { version = "1", optional = true, default-features = false, features = ["sync"] }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+# Today's adapters, for the vectors: the same credential given to both must
+# come out as the same principal. A test's dependency only.
+plexus-auth-core = { version = "0.3.5", features = ["adapters"] }
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+url = "2"
+nostr = { version = "0.45", default-features = false, features = ["std", "os-rng"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
