@@ -15,6 +15,11 @@
 //! No feature is on unless named, and a build with one holds none of
 //! another's dependencies.
 //!
+//! One feature is not a [`Kind`]: `passkey` (the `passkey` module) checks a
+//! passkey's registration and assertions, a round trip a route or a machine
+//! drives rather than one string presented. Its refusals are [`Refused`]
+//! too.
+//!
 //! # Trying several kinds
 //!
 //! A credential arrives as one string (a bearer value, a cookie's value).
@@ -74,6 +79,8 @@ pub mod key;
 pub mod nostr;
 #[cfg(feature = "oidc")]
 pub mod oidc;
+#[cfg(feature = "passkey")]
+pub mod passkey;
 pub mod replay;
 #[cfg(any(feature = "oidc", feature = "idp"))]
 pub mod rs256;
@@ -177,6 +184,14 @@ pub enum Reason {
     /// The kind could not reach what it verifies against (an issuer's
     /// keys). Not a verdict on the credential.
     Unavailable,
+    /// A passkey's: the challenge signed is not the one its purpose and
+    /// statement make.
+    Challenge,
+    /// A passkey's: the user was not present, or not verified.
+    Unverified,
+    /// A passkey's: the authenticator is not one the verifier's policy
+    /// admits, or not as it was enrolled.
+    NotAdmitted,
 }
 
 impl Reason {
@@ -193,6 +208,9 @@ impl Reason {
             Self::NotYetValid => "not_yet_valid",
             Self::Replayed => "replayed",
             Self::Unavailable => "unavailable",
+            Self::Challenge => "challenge",
+            Self::Unverified => "unverified",
+            Self::NotAdmitted => "not_admitted",
         }
     }
 }

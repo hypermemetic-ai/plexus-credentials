@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-const KINDS: [&str; 4] = ["key", "oidc", "idp", "nostr"];
+const KINDS: [&str; 5] = ["key", "oidc", "idp", "nostr", "passkey"];
 
 /// What only a token kind needs: reading a JWT, and asking an issuer for its
 /// keys over HTTP.
@@ -84,6 +84,15 @@ fn nostr_alone_holds_no_other_kinds_crates() {
 }
 
 #[test]
+fn passkey_alone_holds_no_other_kinds_crates() {
+    let tree = tree("passkey");
+    assert!(tree.contains("webauthn-rs-core"), "{tree:?}");
+    holds_none("passkey", &tree, &JWT_AND_HTTP, "a JWT or HTTP crate");
+    holds_none("passkey", &tree, &NOSTR, "a nostr crate");
+    holds_none("passkey", &tree, &ED25519, "the key kind's crates");
+}
+
+#[test]
 fn no_build_depends_on_anything_of_plexus() {
     let all = tree(&KINDS.join(","));
     let plexus: Vec<&String> = all.iter().filter(|name| name.starts_with("plexus") && *name != "plexus-credentials").collect();
@@ -92,7 +101,7 @@ fn no_build_depends_on_anything_of_plexus() {
 
 #[test]
 fn each_feature_builds_alone() {
-    for features in ["", "key", "oidc", "idp", "nostr"] {
+    for features in ["", "key", "oidc", "idp", "nostr", "passkey"] {
         let out = cargo(&["check", "--locked", "--lib", "--quiet", "--no-default-features", "--features", features]);
         assert!(out.status.success(), "cargo check --features {features:?}:\n{}", String::from_utf8_lossy(&out.stderr));
     }
