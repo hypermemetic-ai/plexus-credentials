@@ -201,6 +201,28 @@ fn an_agent_id_is_1_to_64_of_its_alphabet() {
     }
 }
 
+// ── when a proof ends ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_proof_ends_when_its_window_does() {
+    let kind = Key::new([ADDRESS]).unwrap();
+    // dated ten seconds ago: good for fifty more
+    let proof = sign_key_proof(&SEED, ADDRESS, "worker-3", &[5; 32], AT - 10);
+    let proved = kind.prove(&proof, AT).await.expect("accepted");
+    assert_eq!(proved.principal, key::principal(SigningKey::from_bytes(&SEED).verifying_key().as_bytes()));
+    assert_eq!(proved.ends, Some(AT - 10 + key::WINDOW_PAST_SECS));
+    // the end is the last second it would have verified at
+    let again = |nonce: u8| sign_key_proof(&SEED, ADDRESS, "worker-3", &[nonce; 32], AT - 10);
+    assert!(verify(&kind, &again(6), AT + 50).await.is_ok());
+    assert_eq!(reason(&kind, &again(7), AT + 51).await, Reason::Expired);
+    // dated as far ahead as a proof may be, it ends ninety seconds on and no later
+    let ahead = sign_key_proof(&SEED, ADDRESS, "worker-3", &[8; 32], AT + key::WINDOW_FUTURE_SECS);
+    assert_eq!(kind.prove(&ahead, AT).await.unwrap().ends, Some(AT + 90));
+    // one proof is good once, whichever way it is asked
+    assert_eq!(kind.prove(&ahead, AT).await.unwrap_err().reason, Reason::Replayed);
+    assert_eq!(reason(&kind, &proof, AT).await, Reason::Replayed);
+}
+
 // ── the record of proofs already accepted ──────────────────────────────
 
 mod record {
@@ -211,6 +233,30 @@ mod record {
     use plexus_credentials::replay::{Memory, Record, Recording};
 
     use super::*;
+
+    #[tokio::test]
+    async fn proofs_from_more_fresh_keys_than_the_record_holds_are_refused_as_unavailable() {
+        let record = Arc::new(Memory::holding(40));
+        let kind = Key::new([ADDRESS]).unwrap().recorded_in(record.clone());
+        // anybody can make a key: a hundred of them, each with a good proof, inside the keep
+        let proofs: Vec<String> = (1..=100u8).map(|n| sign_key_proof(&[n; 32], ADDRESS, "worker-3", &[5; 32], AT)).collect();
+        let mut answers = Vec::new();
+        for proof in &proofs {
+            answers.push(verify(&kind, proof, AT).await.map_err(|r| r.reason));
+            assert!(record.held() <= 40, "memory stopped growing");
+        }
+        assert_eq!(answers.iter().filter(|a| a.is_ok()).count(), 40);
+        assert_eq!(answers.iter().filter(|a| **a == Err(Reason::Unavailable)).count(), 60, "{answers:?}");
+        assert_eq!(record.held(), 40);
+        // full, the record still refuses a proof it holds as replayed, and never accepts one it could not write
+        assert_eq!(reason(&kind, &proofs[0], AT).await, Reason::Replayed);
+        let refused = verify(&kind, &proofs[99], AT).await.unwrap_err();
+        assert_eq!(refused.reason, Reason::Unavailable);
+        assert!(refused.detail.contains("full"), "{refused}");
+        // and a proof refused for what it says costs the record nothing
+        let _ = verify(&kind, &sign_key_proof(&[201; 32], "ws://elsewhere.example", "worker-3", &[5; 32], AT), AT).await;
+        assert_eq!(record.held(), 40);
+    }
 
     #[tokio::test]
     async fn a_proof_one_instance_accepted_is_refused_by_another_sharing_its_record() {

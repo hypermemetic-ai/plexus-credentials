@@ -109,6 +109,23 @@ async fn an_event_presented_twice_is_refused_as_replayed() {
 }
 
 #[tokio::test]
+async fn an_event_ends_when_its_window_does() {
+    let kind = Nostr::new([SERVICE]).unwrap();
+    let at = now();
+    let credential = nip98(&keys(), SERVICE, "GET", at - 20);
+    let proved = kind.prove(&credential, at).await.expect("accepted");
+    assert_eq!(proved.principal, format!("nostr:{}", keys().public_key().to_hex()));
+    assert_eq!(proved.ends, Some(at - 20 + plexus_credentials::nostr::WINDOW_PAST_SECS));
+    assert_eq!(kind.prove(&credential, at).await.unwrap_err().reason, Reason::Replayed);
+    // a request with a body says the same
+    let body = b"{}";
+    let hash: String = sha2::Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
+    let posted = STANDARD.encode(event_json(&keys(), &[["u", SERVICE], ["method", "POST"], ["payload", &hash]], EventKind::HttpAuth, at));
+    let kind = Nostr::new([SERVICE]).unwrap().for_method("POST");
+    assert_eq!(kind.prove_request(&posted, body, at).await.unwrap().ends, Some(at + 60));
+}
+
+#[tokio::test]
 async fn an_event_whose_signature_does_not_verify_is_refused() {
     let kind = Nostr::new([SERVICE]).unwrap();
     let at = now();

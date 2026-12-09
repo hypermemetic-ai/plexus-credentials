@@ -28,6 +28,13 @@ struct Published {
     /// What the discovery document says its issuer is.
     says_issuer: String,
     cache_control: Option<String>,
+    /// Where the key set is, as a path under the issuer.
+    keys_at: String,
+    /// What discovery names as `jwks_uri`, when not where the key set is.
+    says_keys_at: Option<String>,
+    /// What an address the key set moved away from still answers; `None`:
+    /// nothing, a 404.
+    left_behind: Option<Vec<(String, TestKey)>>,
 }
 
 pub struct LocalIssuer {
@@ -53,6 +60,9 @@ impl LocalIssuer {
             keys: vec![(kid.to_string(), TestKey::One)],
             says_issuer: url.clone(),
             cache_control: None,
+            keys_at: "/jwks.json".to_string(),
+            says_keys_at: None,
+            left_behind: None,
         }));
         let discovery_hits = Arc::new(AtomicUsize::new(0));
         let jwks_hits = Arc::new(AtomicUsize::new(0));
@@ -75,16 +85,22 @@ impl LocalIssuer {
                     let target = request.split_whitespace().nth(1).unwrap_or("");
                     let (status, body, cache) = {
                         let p = state.lock().unwrap();
-                        match target.strip_prefix(path) {
-                            Some("/.well-known/openid-configuration") => {
+                        let under = target.strip_prefix(path);
+                        let published = match under {
+                            Some(at) if at == p.keys_at => Some(&p.keys),
+                            Some("/jwks.json") => p.left_behind.as_ref(),
+                            _ => None,
+                        };
+                        match (under, published) {
+                            (Some("/.well-known/openid-configuration"), _) => {
                                 dh.fetch_add(1, Ordering::SeqCst);
-                                let doc = json!({ "issuer": p.says_issuer, "jwks_uri": format!("{base}/jwks.json") });
+                                let keys_at = p.says_keys_at.clone().unwrap_or_else(|| format!("{base}{}", p.keys_at));
+                                let doc = json!({ "issuer": p.says_issuer, "jwks_uri": keys_at });
                                 ("200 OK", doc.to_string(), None)
                             }
-                            Some("/jwks.json") => {
+                            (_, Some(published)) => {
                                 jh.fetch_add(1, Ordering::SeqCst);
-                                let keys: Vec<Value> = p
-                                    .keys
+                                let keys: Vec<Value> = published
                                     .iter()
                                     .map(|(kid, key)| {
                                         let mut jwk: Value = serde_json::from_str(JWKS[*key as usize]).unwrap();
@@ -118,6 +134,30 @@ impl LocalIssuer {
     /// Have the discovery document name `issuer` as its own.
     pub fn say_issuer(&self, issuer: &str) {
         self.published.lock().unwrap().says_issuer = issuer.to_string();
+    }
+
+    /// Move the key set to `path`, publishing `keys` there. The address it
+    /// was at goes on answering with the keys it had (`leave`), or stops
+    /// answering.
+    pub fn move_keys_to(&self, path: &str, keys: &[(&str, TestKey)], leave: bool) {
+        let mut p = self.published.lock().unwrap();
+        let old = std::mem::replace(&mut p.keys, keys.iter().map(|(kid, key)| (kid.to_string(), *key)).collect());
+        p.left_behind = leave.then_some(old);
+        p.keys_at = path.to_string();
+    }
+
+    /// Have the discovery document name `uri` as its `jwks_uri`.
+    pub fn say_keys_at(&self, uri: &str) {
+        self.published.lock().unwrap().says_keys_at = Some(uri.to_string());
+    }
+
+    /// Have the key set's response say how long to keep it.
+    pub fn say_cache_control(&self, value: &str) {
+        self.published.lock().unwrap().cache_control = Some(value.to_string());
+    }
+
+    pub fn discoveries(&self) -> usize {
+        self.discovery_hits.load(Ordering::SeqCst)
     }
 
     pub fn jwks_fetches(&self) -> usize {

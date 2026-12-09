@@ -25,6 +25,18 @@
 //! the whole value, so a key the issuer rotated in is found and a flood of
 //! unknown `kid`s costs one fetch a minute. Fetches are single-flight.
 //!
+//! # Where the keys are
+//!
+//! A fetch of the keys is two documents: discovery, then the key set at
+//! the `jwks_uri` discovery names. Discovery is asked at every fetch, and
+//! no address is remembered from one fetch to the next. So an issuer that
+//! moves its key set is followed at the next fetch, whether the address it
+//! left stops answering or goes on answering with the keys it had; and the
+//! keys held are never older than the address they came from. If discovery
+//! cannot be had, or stops naming this issuer, or names an address that is
+//! neither `https` nor on the issuer's origin, the fetch has failed: the
+//! address the keys came from last time is not asked instead.
+//!
 //! # A key the issuer withdrew
 //!
 //! An issuer that withdraws a key takes it out of its key set, and it stops
@@ -38,9 +50,18 @@
 //! succeeded; [`Issuer::held_for`] states another age). Past that age no
 //! token verifies, and each is refused as [`Reason::Unavailable`] until a
 //! fetch succeeds. That age is therefore the longest a withdrawn key can
-//! verify, whatever happens to the issuer or to the way to it. A shorter
-//! age forgets a withdrawn key sooner and rides out a shorter outage; an
-//! age shorter than the time the key set is kept for becomes that time.
+//! verify, whatever happens to the issuer, to the way to it, or to where
+//! it keeps its keys. A shorter age forgets a withdrawn key sooner and
+//! rides out a shorter outage.
+//!
+//! The keys are fetched again when the key set's own time is up or half
+//! the age is, whichever is first. With the two hours that is the key
+//! set's time, as it always was. With an age at or below twice the key
+//! set's time it is half the age: the keys are asked for again with the
+//! other half still to go, so one fetch that fails refuses nobody, and the
+//! issuer has that half (less the [`FAILED_FETCH_INTERVAL`] between tries)
+//! to come back in. An age of nothing trusts nothing: every token is
+//! refused as unavailable and the issuer is never asked.
 //!
 //! # A fetch that fails
 //!
@@ -54,6 +75,20 @@
 //! their age are held, other tokens are verified with them and do not wait
 //! for it; only when nothing held can be trusted do they wait, for the one
 //! fetch.
+//!
+//! # A caller that goes away
+//!
+//! Anybody can present a token and hang up. On a tokio runtime a fetch
+//! runs as a task of its own: the caller that started it waits for it, and
+//! a caller that is dropped leaves it running. It ends by itself, within
+//! [`FETCH_DEADLINE`] whatever its fetcher does, and is then counted like
+//! any other: its keys are held, or its failure starts the interval, and
+//! the one refetch a minute an unknown `kid` is allowed is spent then, by
+//! a fetch that was made, never by one that was only begun. So hanging up
+//! neither stops a fetch nor uses up the next one. Verified with no tokio
+//! runtime to leave it with (a fetcher of the application's own, on
+//! another executor), the fetch is its caller's and ends with it: an
+//! abandoned one counts for nothing, and the next token starts another.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -182,6 +217,12 @@ pub const HELD_KEYS_MAX_AGE: Duration = Duration::from_secs(2 * 3600);
 /// whole value. Unless [`Issuer::retrying_after`] states another interval.
 pub const FAILED_FETCH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The longest one fetch of the keys (discovery, then the key set) may
+/// take before it counts as failed, whatever fetcher it is made with. A
+/// fetch outlives the caller that started it, so nothing else would end one
+/// that hangs.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+
 fn ttl_from_cache_control(cache_control: Option<&str>) -> Duration {
     let Some(cc) = cache_control else {
         return MAX_TTL;
@@ -231,7 +272,6 @@ fn trusted_jwks_uri(issuer: &Url, jwks_uri: &Url) -> bool {
 // ── The issuer ─────────────────────────────────────────────────────────
 
 struct Cache {
-    jwks_uri: Option<Url>,
     keys: HashMap<String, DecodingKey>,
     /// When the keys were last fetched; `None` when never.
     fetched_at: Option<Instant>,
@@ -246,16 +286,17 @@ struct Cache {
     generation: u64,
     /// Why the last fetch failed, for callers that waited on it.
     last_error: Option<String>,
-    /// When an unknown `kid` last caused a fetch.
+    /// When a fetch an unknown `kid` caused last came to its end.
     kid_miss_at: Option<Instant>,
 }
 
 impl Cache {
     /// Whether the key set is inside the time it is kept for: the time its
-    /// response named, or the age held keys are trusted for when that is
-    /// shorter.
+    /// response named, or half the age held keys are trusted for when that
+    /// is shorter, so that the other half is there to ride out a fetch that
+    /// fails.
     fn fresh(&self, max_age: Duration) -> bool {
-        !self.refetch && self.fetched_at.is_some_and(|t| t.elapsed() < self.ttl.min(max_age))
+        !self.refetch && self.fetched_at.is_some_and(|t| t.elapsed() < self.ttl.min(max_age / 2))
     }
 
     /// Whether the held keys may verify a token: fetched, and no older than
@@ -315,9 +356,14 @@ pub struct Issuer {
     fetch: Arc<dyn Fetch>,
     held_for: Duration,
     retry_after: Duration,
+    shared: Arc<Shared>,
+}
+
+/// What a fetch that outlives its caller still holds.
+struct Shared {
     cache: Mutex<Cache>,
     /// Held across a fetch, so fetches at the same time become one.
-    flight: tokio::sync::Mutex<()>,
+    flight: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Issuer {
@@ -351,18 +397,19 @@ impl Issuer {
             fetch: Arc::new(Http::new()),
             held_for: HELD_KEYS_MAX_AGE,
             retry_after: FAILED_FETCH_INTERVAL,
-            cache: Mutex::new(Cache {
-                jwks_uri: None,
-                keys: HashMap::new(),
-                fetched_at: None,
-                ttl: Duration::ZERO,
-                refetch: false,
-                failed_at: None,
-                generation: 0,
-                last_error: None,
-                kid_miss_at: None,
+            shared: Arc::new(Shared {
+                cache: Mutex::new(Cache {
+                    keys: HashMap::new(),
+                    fetched_at: None,
+                    ttl: Duration::ZERO,
+                    refetch: false,
+                    failed_at: None,
+                    generation: 0,
+                    last_error: None,
+                    kid_miss_at: None,
+                }),
+                flight: Arc::new(tokio::sync::Mutex::new(())),
             }),
-            flight: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -382,6 +429,13 @@ impl Issuer {
     /// fetch that succeeded, and no longer, while fetching them again
     /// fails. [`HELD_KEYS_MAX_AGE`] unless said. This is the longest a key
     /// the issuer withdrew can go on verifying.
+    ///
+    /// The keys are fetched again once half of `age` is up, when their
+    /// response named a longer time, so half of it is always left to ride
+    /// out a fetch that fails. An age under two minutes therefore asks the
+    /// issuer more often than the minute a key set is otherwise kept for at
+    /// the least, and an age of nothing verifies nothing: every token is
+    /// refused as [`Reason::Unavailable`], and the issuer is not asked.
     pub fn held_for(mut self, age: Duration) -> Self {
         self.held_for = age;
         self
@@ -424,7 +478,7 @@ impl Issuer {
     /// key set has left and however lately a fetch failed. Costs a fetch
     /// and weakens nothing: how old the held keys are is not forgotten.
     pub fn refetch_next(&self) {
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.shared.cache.lock().unwrap();
         cache.refetch = true;
         cache.failed_at = None;
         cache.kid_miss_at = None;
@@ -440,6 +494,12 @@ impl Issuer {
             return Err(Refused::new(Reason::NotThisKind, format!("not a token of {}", self.name())));
         }
         let bad = |why: String| Refused::new(Reason::Malformed, format!("token: {why}"));
+        if self.held_for.is_zero() {
+            return Err(Refused::new(
+                Reason::Unavailable,
+                "the issuer's keys are trusted for no time: the age they are held for is configured as nothing",
+            ));
+        }
 
         let header = decode_header(token).map_err(|e| bad(e.to_string()))?;
         if header.alg != Algorithm::RS256 {
@@ -448,7 +508,7 @@ impl Issuer {
         let kid = header.kid.ok_or_else(|| bad("the header names no `kid`".into()))?;
 
         let (fresh, generation) = {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.shared.cache.lock().unwrap();
             (cache.fresh(self.held_for), cache.generation)
         };
         if !fresh {
@@ -527,7 +587,7 @@ impl Issuer {
     /// never fetched, or fetched longer ago than the stated age with every
     /// fetch since failing, they verify nothing.
     fn key(&self, kid: &str) -> Result<Option<DecodingKey>, Refused> {
-        let cache = self.cache.lock().unwrap();
+        let cache = self.shared.cache.lock().unwrap();
         if cache.trusted(self.held_for) {
             return Ok(cache.keys.get(kid).cloned());
         }
@@ -548,22 +608,26 @@ impl Issuer {
     /// fetch is not due. `seen` is the generation the caller read before
     /// deciding to. It answers nothing: what the keys held afterwards are
     /// good for is [`Issuer::key`]'s to say.
+    ///
+    /// The fetch is not this caller's to stop. On a tokio runtime it runs
+    /// as a task of its own, so a caller that goes away leaves it running
+    /// to its end, where it is counted like any other.
     async fn refresh(&self, seen: u64, kid_miss: bool) {
         // With keys that can be trusted in hand, a token does not wait for
         // a fetch somebody else is making: it is verified with them. An
         // unknown `kid` waits, since only the fetch can settle it; and so
         // does everybody when nothing held can be trusted.
-        let wait = kid_miss || !self.cache.lock().unwrap().trusted(self.held_for);
-        let _flight = if wait {
-            self.flight.lock().await
+        let wait = kid_miss || !self.shared.cache.lock().unwrap().trusted(self.held_for);
+        let flight = if wait {
+            self.shared.flight.clone().lock_owned().await
         } else {
-            match self.flight.try_lock() {
+            match self.shared.flight.clone().try_lock_owned() {
                 Ok(flight) => flight,
                 Err(_) => return,
             }
         };
-        let jwks_uri = {
-            let mut cache = self.cache.lock().unwrap();
+        {
+            let cache = self.shared.cache.lock().unwrap();
             if cache.generation != seen {
                 return;
             }
@@ -571,27 +635,96 @@ impl Issuer {
             if cache.failed_at.is_some_and(|t| t.elapsed() < self.retry_after) {
                 return;
             }
-            if kid_miss {
-                if cache.kid_miss_at.is_some_and(|t| t.elapsed() < KID_MISS_REFRESH_INTERVAL) {
-                    return;
-                }
-                cache.kid_miss_at = Some(Instant::now());
+            // Nor is one an unknown `kid` caused. The allowance is spent
+            // when such a fetch ends, not here: one that never ended spent
+            // nothing.
+            if kid_miss && cache.kid_miss_at.is_some_and(|t| t.elapsed() < KID_MISS_REFRESH_INTERVAL) {
+                return;
             }
-            cache.jwks_uri.clone()
-        };
+        }
 
-        let fetched = self.fetch_keys(jwks_uri).await;
-        let mut cache = self.cache.lock().unwrap();
+        let flown = Flight {
+            shared: self.shared.clone(),
+            fetch: self.fetch.clone(),
+            issuer: self.url.clone(),
+            held_for: self.held_for,
+            kid_miss,
+        };
+        match tokio::runtime::Handle::try_current() {
+            // Its own task, holding the flight to its end. This caller
+            // waits for it; dropped, it leaves the task running.
+            Ok(runtime) => {
+                let _ = runtime
+                    .spawn(async move {
+                        // Dropped before the flight is let go, whatever
+                        // ends the task.
+                        let mut unsettled = Unsettled(Some(&flown));
+                        let fetched = match tokio::time::timeout(FETCH_DEADLINE, flown.fetch_keys()).await {
+                            Ok(fetched) => fetched,
+                            Err(_) => Err(format!("the issuer did not answer within {} s", FETCH_DEADLINE.as_secs())),
+                        };
+                        unsettled.0 = None;
+                        flown.settle(fetched);
+                        drop(flight);
+                    })
+                    .await;
+            }
+            // No runtime to leave it with: the fetch is this caller's, and
+            // ends with it. An abandoned one settles nothing and spends
+            // nothing, and the next token starts another.
+            Err(_) => {
+                let fetched = flown.fetch_keys().await;
+                flown.settle(fetched);
+                drop(flight);
+            }
+        }
+    }
+}
+
+/// One fetch of the keys, with everything it needs to end without the
+/// caller that started it.
+struct Flight {
+    shared: Arc<Shared>,
+    fetch: Arc<dyn Fetch>,
+    issuer: Url,
+    held_for: Duration,
+    kid_miss: bool,
+}
+
+/// A fetch running as its own task that has not been written down yet. If
+/// the task ends without that (its fetcher panicked, or the runtime is
+/// going away), it is written down as failed, so that it is not tried again
+/// for every token.
+struct Unsettled<'a>(Option<&'a Flight>);
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if let Some(flown) = self.0.take() {
+            flown.settle(Err("the fetch did not come to an end".to_string()));
+        }
+    }
+}
+
+impl Flight {
+    fn name(&self) -> &str {
+        self.issuer.as_str().trim_end_matches('/')
+    }
+
+    /// Write down how the fetch ended.
+    fn settle(&self, fetched: Result<(HashMap<String, DecodingKey>, Duration), String>) {
+        let mut cache = self.shared.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.generation += 1;
+        if self.kid_miss {
+            cache.kid_miss_at = Some(Instant::now());
+        }
         match fetched {
-            Ok((keys, ttl, jwks_uri)) => {
+            Ok((keys, ttl)) => {
                 cache.last_error = None;
                 cache.failed_at = None;
                 cache.refetch = false;
                 cache.keys = keys;
                 cache.ttl = ttl;
                 cache.fetched_at = Some(Instant::now());
-                cache.jwks_uri = Some(jwks_uri);
             }
             Err(why) => {
                 cache.last_error = Some(why);
@@ -604,14 +737,15 @@ impl Issuer {
         }
     }
 
-    async fn fetch_keys(&self, jwks_uri: Option<Url>) -> Result<(HashMap<String, DecodingKey>, Duration, Url), String> {
-        let jwks_uri = match jwks_uri {
-            Some(uri) => uri,
-            None => self.discover().await?,
-        };
+    /// The key set, from wherever discovery says it is now. Discovery is
+    /// asked at every fetch: an address learned earlier is never asked
+    /// behind its back, so keys are only ever replaced by what the issuer
+    /// names today.
+    async fn fetch_keys(&self) -> Result<(HashMap<String, DecodingKey>, Duration), String> {
+        let jwks_uri = self.discover().await?;
         let doc = self.fetch.fetch(&jwks_uri).await.map_err(|e| format!("the issuer's keys could not be fetched: {e}"))?;
         let keys = parse_jwks(&doc.body)?;
-        Ok((keys, ttl_from_cache_control(doc.cache_control.as_deref()), jwks_uri))
+        Ok((keys, ttl_from_cache_control(doc.cache_control.as_deref())))
     }
 
     /// The `jwks_uri` the issuer's discovery document names. The document
@@ -630,7 +764,7 @@ impl Issuer {
             ));
         }
         let jwks_uri = Url::parse(&parsed.jwks_uri).map_err(|e| format!("discovery: `jwks_uri` is not a URL: {e}"))?;
-        if !trusted_jwks_uri(&self.url, &jwks_uri) {
+        if !trusted_jwks_uri(&self.issuer, &jwks_uri) {
             return Err(format!("discovery: `jwks_uri` {jwks_uri} is neither https nor on the issuer's origin"));
         }
         Ok(jwks_uri)
@@ -664,6 +798,33 @@ mod tests {
         assert_eq!(ttl_from_cache_control(Some("Max-Age=120, must-revalidate")), Duration::from_secs(120));
         assert_eq!(ttl_from_cache_control(Some("max-age=86400")), MAX_TTL);
         assert_eq!(ttl_from_cache_control(Some("max-age=0")), MIN_TTL);
+    }
+
+    #[test]
+    fn keys_are_due_at_their_own_time_or_half_their_age_whichever_is_first() {
+        let fetched = |ago: u64, ttl: u64| Cache {
+            keys: HashMap::new(),
+            fetched_at: Instant::now().checked_sub(Duration::from_secs(ago)),
+            ttl: Duration::from_secs(ttl),
+            refetch: false,
+            failed_at: None,
+            generation: 0,
+            last_error: None,
+            kid_miss_at: None,
+        };
+        // the two hours unless said: the key set's time decides, an hour at most
+        assert!(fetched(3500, 3600).fresh(HELD_KEYS_MAX_AGE));
+        assert!(!fetched(3700, 3600).fresh(HELD_KEYS_MAX_AGE));
+        assert!(!fetched(100, 60).fresh(HELD_KEYS_MAX_AGE));
+        // an age no longer than the key set's time: due at half of it, trusted to its end
+        let age = Duration::from_secs(600);
+        assert!(fetched(290, 3600).fresh(age));
+        assert!(!fetched(310, 3600).fresh(age));
+        assert!(fetched(310, 3600).trusted(age) && fetched(590, 3600).trusted(age));
+        assert!(!fetched(610, 3600).trusted(age));
+        // never fetched, or told to fetch: due
+        assert!(!Cache { fetched_at: None, ..fetched(0, 3600) }.fresh(age));
+        assert!(!Cache { refetch: true, ..fetched(1, 3600) }.fresh(age));
     }
 
     #[test]

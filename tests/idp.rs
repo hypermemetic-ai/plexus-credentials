@@ -35,6 +35,11 @@ async fn a_plexus_idp_token_is_the_same_principal_as_todays_adapter() {
     assert_eq!(ours, format!("idp:{ALICE}"));
     assert_eq!(Some(ours), today(&theirs, &token).await);
     assert_eq!(kind.name(), "plexus-idp");
+
+    // and it ends when the token says it does
+    let brief = mint("idp-1", TestKey::One, json!({ "iss": issuer.url, "aud": AUDIENCE, "sub": ALICE, "exp": at + 10, "iat": at - 5 }));
+    let proved = kind.prove(&brief, at).await.expect("accepted");
+    assert_eq!((proved.principal, proved.ends), (format!("idp:{ALICE}"), Some(at + 10)));
 }
 
 #[tokio::test]

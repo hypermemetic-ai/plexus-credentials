@@ -37,7 +37,7 @@
 //!   one name.
 
 use crate::rs256::{AudienceClaim, Issuer, encoded_subject};
-use crate::{BadConfig, Kind, Reason, Refused, Verifying};
+use crate::{BadConfig, Kind, Proved, Proving, Reason, Refused, Verifying};
 
 /// WorkOS's API, the base of its per-client issuers.
 pub const WORKOS_API: &str = "https://api.workos.com";
@@ -131,12 +131,18 @@ impl Kind for Oidc {
     }
 
     fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a> {
+        let proving = self.prove(credential, at);
+        Box::pin(async move { Ok(proving.await?.principal) })
+    }
+
+    /// The principal, and the token's `exp`.
+    fn prove<'a>(&'a self, credential: &'a str, at: i64) -> Proving<'a> {
         Box::pin(async move {
             let verified = self.issuer.verify(credential, at).await?;
             if verified.subject.is_empty() {
                 return Err(Refused::new(Reason::Malformed, "token: `sub` is empty"));
             }
-            Ok(format!("oidc:{}/{}", self.provider, encoded_subject(&verified.subject)))
+            Ok(Proved::until(format!("oidc:{}/{}", self.provider, encoded_subject(&verified.subject)), verified.expires))
         })
     }
 }

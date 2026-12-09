@@ -38,13 +38,18 @@
 //!
 //! # What a kind cannot know by itself
 //!
-//! Three things are the application's to set up, and each kind's own docs
+//! Four things are the application's to set up, and each kind's own docs
 //! say how:
 //!
+//! - **A principal is not a lifetime.** [`Kind::verify`] answers who; it
+//!   does not say for how long. [`Kind::prove`] answers that too
+//!   ([`Proved::ends`]), and a session minted from a credential ends no
+//!   later than the credential does.
 //! - **Once means once per record.** A key proof and a NIP-98 event are
 //!   good one time, and the record of those already accepted is in the
 //!   kind's memory unless the application gives it one ([`replay::Record`])
-//!   that its instances and replicas share and a restart keeps.
+//!   that its instances and replicas share and a restart keeps. The record
+//!   in memory is bounded, and refuses past its cap.
 //! - **A provider name is one issuer.** `oidc::Oidc::distinct` and
 //!   `idp::Idp::distinct` refuse two issuers that would share principals,
 //!   among the kinds they are shown.
@@ -89,6 +94,60 @@ pub trait Kind: Send + Sync {
     /// The time is the caller's to say; a kind reads no clock for what a
     /// credential claims about time.
     fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a>;
+
+    /// Verify `credential` as [`Kind::verify`] does, and answer when it
+    /// ends beside the principal: see [`Proved`].
+    ///
+    /// This is the one to ask before minting anything that outlives the
+    /// call (a session): nothing made from a credential should stand after
+    /// the credential itself would be refused. A credential is presented
+    /// to one of the two, never both: one that is good once ([`replay`]) is
+    /// used up by either.
+    ///
+    /// A kind that says nothing of an end need not write this: unless it
+    /// does, the answer is [`Kind::verify`]'s principal with no end. A kind
+    /// that writes it writes [`Kind::verify`] as this answer's principal.
+    fn prove<'a>(&'a self, credential: &'a str, at: i64) -> Proving<'a> {
+        let verifying = self.verify(credential, at);
+        Box::pin(async move { Ok(Proved::new(verifying.await?)) })
+    }
+}
+
+/// The answer [`Kind::prove`] is working on: what was proved, or the
+/// refusal.
+pub type Proving<'a> = Pin<Box<dyn Future<Output = Result<Proved, Refused>> + Send + 'a>>;
+
+/// What a credential proved: who presented it, and when it ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Proved {
+    /// The principal, as [`Kind::verify`] answers it.
+    pub principal: String,
+    /// The last second, since the epoch, at which this credential would
+    /// still have verified: a token's `exp`, the end of a key proof's or a
+    /// NIP-98 event's window. Never before the `at` it was verified at.
+    ///
+    /// It is a ceiling and not a lifetime. Whatever is minted from the
+    /// credential ends at the earlier of this and the application's own
+    /// limit: an issuer may sign a token good for years, and `i64::MAX` is
+    /// a value this can hold. `None` is a kind that does not say, which is
+    /// no promise that the credential lasts: the application's own limit
+    /// is then the only one.
+    pub ends: Option<i64>,
+}
+
+impl Proved {
+    /// `principal`, proved by a credential whose kind says nothing of an
+    /// end.
+    pub fn new(principal: impl Into<String>) -> Self {
+        Self { principal: principal.into(), ends: None }
+    }
+
+    /// `principal`, proved by a credential that ends at `ends`, in seconds
+    /// since the epoch.
+    pub fn until(principal: impl Into<String>, ends: i64) -> Self {
+        Self { principal: principal.into(), ends: Some(ends) }
+    }
 }
 
 /// Why a credential was refused.

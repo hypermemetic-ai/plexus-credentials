@@ -75,6 +75,37 @@ async fn a_new_kind_is_one_type_and_stands_beside_the_others() {
     assert_eq!(principal(&kinds, "something else", at).await.unwrap_err().reason, Reason::NotThisKind);
 }
 
+#[tokio::test]
+async fn a_kind_that_says_nothing_of_an_end_answers_none() {
+    // written against `verify` alone, as a kind was before an end could be said
+    let proved = Ticket.prove("ticket.bo", 1_791_600_000).await.unwrap();
+    assert_eq!((proved.principal.as_str(), proved.ends), ("ticket:bo", None));
+    assert_eq!(Ticket.prove("nothing", 0).await.unwrap_err().reason, Reason::NotThisKind);
+    // and one that knows its end says it, by the one other method
+    struct Pass;
+    impl Kind for Pass {
+        fn name(&self) -> &str {
+            "pass"
+        }
+        fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a> {
+            let proving = self.prove(credential, at);
+            Box::pin(async move { Ok(proving.await?.principal) })
+        }
+        fn prove<'a>(&'a self, credential: &'a str, at: i64) -> plexus_credentials::Proving<'a> {
+            Box::pin(async move {
+                match credential.strip_prefix("pass.") {
+                    Some(holder) => Ok(plexus_credentials::Proved::until(format!("pass:{holder}"), at + 300)),
+                    None => Err(Refused::new(Reason::NotThisKind, "not a pass")),
+                }
+            })
+        }
+    }
+    let kinds: Vec<Box<dyn Kind>> = vec![Box::new(Ticket), Box::new(Pass)];
+    assert_eq!(kinds[1].prove("pass.ada", 100).await.unwrap().ends, Some(400));
+    assert_eq!(kinds[1].verify("pass.ada", 100).await.unwrap(), "pass:ada");
+    assert_eq!(kinds[0].prove("ticket.bo", 100).await.unwrap(), plexus_credentials::Proved::new("ticket:bo"));
+}
+
 const KINDS: [&str; 4] = ["idp", "key", "nostr", "oidc"];
 
 fn source(file: &str) -> String {

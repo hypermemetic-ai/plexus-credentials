@@ -49,7 +49,7 @@ use sha2::Digest;
 use url::Url;
 
 use crate::replay::{Memory, Record};
-use crate::{BadConfig, Kind, Reason, Refused, Verifying};
+use crate::{BadConfig, Kind, Proved, Proving, Reason, Refused, Verifying};
 
 /// How far behind the time an event's `created_at` may be, in seconds.
 pub const WINDOW_PAST_SECS: i64 = 60;
@@ -89,7 +89,9 @@ impl Nostr {
     /// Events whose `u` is one of `urls`: the URLs this service is reached
     /// at.
     ///
-    /// Events already accepted are recorded in this value's own memory,
+    /// Events already accepted are recorded in this value's own memory
+    /// ([`crate::replay::DEFAULT_CAPACITY`] of them at most; past that one more
+    /// is refused as [`Reason::Unavailable`]),
     /// until [`Nostr::recorded_in`] names another record.
     pub fn new<I, S>(urls: I) -> Result<Self, BadConfig>
     where
@@ -125,18 +127,26 @@ impl Nostr {
     /// without it. The answer is a future, as [`Kind::verify`]'s is: the
     /// record of used events may be a store that has to be asked.
     pub fn verify_request<'a>(&'a self, credential: &'a str, body: &'a [u8], at: i64) -> Verifying<'a> {
+        let proving = self.prove_request(credential, body, at);
+        Box::pin(async move { Ok(proving.await?.principal) })
+    }
+
+    /// As [`Nostr::verify_request`], answering when the event ends beside
+    /// the principal, as [`Kind::prove`] does.
+    pub fn prove_request<'a>(&'a self, credential: &'a str, body: &'a [u8], at: i64) -> Proving<'a> {
         self.recorded(self.check(credential, Some(body), at))
     }
 
-    /// The answer for an event already checked: its principal, when the
-    /// record says this is the first time.
-    fn recorded<'a>(&'a self, checked: Result<Event, Refused>) -> Verifying<'a> {
+    /// The answer for an event already checked: its principal and the end
+    /// of its window, when the record says this is the first time.
+    fn recorded<'a>(&'a self, checked: Result<Event, Refused>) -> Proving<'a> {
         Box::pin(async move {
             let event = checked?;
             let mut id = b"nostr:".to_vec();
             id.extend_from_slice(event.id.as_bytes());
+            let created = i64::try_from(event.created_at.as_secs()).unwrap_or(i64::MAX);
             match self.record.first(&id, REPLAY_KEEP).await {
-                Ok(true) => Ok(format!("nostr:{}", event.pubkey.to_hex())),
+                Ok(true) => Ok(Proved::until(format!("nostr:{}", event.pubkey.to_hex()), created.saturating_add(WINDOW_PAST_SECS))),
                 Ok(false) => Err(Refused::new(Reason::Replayed, "NIP-98: this event was already used")),
                 Err(why) => Err(Refused::new(
                     Reason::Unavailable,
@@ -201,6 +211,13 @@ impl Kind for Nostr {
     }
 
     fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a> {
+        let proving = self.prove(credential, at);
+        Box::pin(async move { Ok(proving.await?.principal) })
+    }
+
+    /// The principal, and the end of the event's window: its `created_at`
+    /// and [`WINDOW_PAST_SECS`].
+    fn prove<'a>(&'a self, credential: &'a str, at: i64) -> Proving<'a> {
         self.recorded(self.check(credential, None, at))
     }
 }

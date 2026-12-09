@@ -11,7 +11,7 @@
 //! [`Idp::distinct`] refuses two, where it is shown both.
 
 use crate::rs256::Issuer;
-use crate::{BadConfig, Kind, Reason, Refused, Verifying};
+use crate::{BadConfig, Kind, Proved, Proving, Reason, Refused, Verifying};
 
 /// Whether `s` is a UUID as plexus-idp writes one:
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, lowercase hex.
@@ -79,12 +79,18 @@ impl Kind for Idp {
     }
 
     fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a> {
+        let proving = self.prove(credential, at);
+        Box::pin(async move { Ok(proving.await?.principal) })
+    }
+
+    /// The principal, and the token's `exp`.
+    fn prove<'a>(&'a self, credential: &'a str, at: i64) -> Proving<'a> {
         Box::pin(async move {
             let verified = self.issuer.verify(credential, at).await?;
             if !canonical_uuid(&verified.subject) {
                 return Err(Refused::new(Reason::Malformed, "token: `sub` is not a UUID in its canonical form"));
             }
-            Ok(format!("idp:{}", verified.subject))
+            Ok(Proved::until(format!("idp:{}", verified.subject), verified.expires))
         })
     }
 }

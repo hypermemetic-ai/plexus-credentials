@@ -70,7 +70,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 
 use crate::replay::{Memory, Record};
-use crate::{BadConfig, Kind, Reason, Refused, Verifying};
+use crate::{BadConfig, Kind, Proved, Proving, Reason, Refused, Verifying};
 
 /// What a key proof starts with, as a bearer value.
 pub const PREFIX: &str = "plexus-key.";
@@ -171,7 +171,9 @@ impl Key {
     /// server on loopback alone: the module's docs say why not both). Each
     /// is `ws://` or `wss://` and a host.
     ///
-    /// Proofs already accepted are recorded in this value's own memory,
+    /// Proofs already accepted are recorded in this value's own memory
+    /// ([`crate::replay::DEFAULT_CAPACITY`] of them at most; past that one more
+    /// is refused as [`Reason::Unavailable`]),
     /// until [`Key::recorded_in`] names another record.
     pub fn new<I, S>(addresses: I) -> Result<Self, BadConfig>
     where
@@ -209,8 +211,9 @@ impl Key {
     }
 
     /// Everything a proof says, checked; the record is not asked. Answers
-    /// the key and the nonce of a proof that verifies.
-    fn check(&self, credential: &str, at: i64) -> Result<([u8; 32], [u8; 32]), Refused> {
+    /// the key and the nonce of a proof that verifies, and the last second
+    /// of its window.
+    fn check(&self, credential: &str, at: i64) -> Result<([u8; 32], [u8; 32], i64), Refused> {
         let bad = |why: &str| Refused::new(Reason::Malformed, format!("key proof: {why}"));
 
         let Some(encoded) = credential.trim().strip_prefix(PREFIX) else {
@@ -259,7 +262,7 @@ impl Key {
         key.verify_strict(signed.as_bytes(), &Signature::from_bytes(&sig))
             .map_err(|_| Refused::new(Reason::Signature, "key proof: the signature does not verify"))?;
 
-        Ok((key_bytes, nonce))
+        Ok((key_bytes, nonce, proof.ts.saturating_add(WINDOW_PAST_SECS)))
     }
 }
 
@@ -269,13 +272,21 @@ impl Kind for Key {
     }
 
     fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a> {
+        let proving = self.prove(credential, at);
+        Box::pin(async move { Ok(proving.await?.principal) })
+    }
+
+    /// The principal, and the end of the proof's window: its `ts` and
+    /// [`WINDOW_PAST_SECS`], which is [`WINDOW_PAST_SECS`] +
+    /// [`WINDOW_FUTURE_SECS`] from `at` at the most.
+    fn prove<'a>(&'a self, credential: &'a str, at: i64) -> Proving<'a> {
         // Checked before the future is made, so a proof refused for what it
         // says costs no allocation of one that waits.
         let checked = self.check(credential, at);
         Box::pin(async move {
-            let (key, nonce) = checked?;
+            let (key, nonce, ends) = checked?;
             match self.record.first(&record_id(&key, &nonce), REPLAY_KEEP).await {
-                Ok(true) => Ok(principal(&key)),
+                Ok(true) => Ok(Proved::until(principal(&key), ends)),
                 Ok(false) => Err(Refused::new(Reason::Replayed, "key proof: this proof was already used")),
                 Err(why) => Err(Refused::new(
                     Reason::Unavailable,
