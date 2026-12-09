@@ -133,7 +133,8 @@ async fn a_token_for_another_audience_is_refused() {
     let theirs = OidcAdapter::generic("logto", &issuer.url, AUDIENCE, ClaimMap::default()).unwrap();
     let at = now();
 
-    for aud in [json!("https://other.example"), json!(["https://other.example", "x"]), json!(7)] {
+    // (an `aud` that is no string and no list of them is malformed: `shapes`, below)
+    for aud in [json!("https://other.example"), json!(["https://other.example", "x"]), json!([])] {
         let token = mint("k1", TestKey::One, with(claims(&issuer.url, at), "aud", aud.clone()));
         assert_eq!(reason(&kind, &token, at).await, Reason::WrongAudience, "{aud}");
         assert_eq!(today(&theirs, &token).await, None, "{aud}: today's adapter");
@@ -891,7 +892,7 @@ mod left_running {
     use std::task::{Context, Poll, Wake};
     use std::time::Duration;
 
-    use plexus_credentials::rs256::{Document, FETCH_DEADLINE, Fetch, Fetching, Issuer};
+    use plexus_credentials::rs256::{Document, Fetch, Fetching, Issuer};
 
     use super::*;
 
@@ -951,28 +952,9 @@ mod left_running {
         Oidc::over("logto", configured).unwrap()
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_fetch_that_never_answers_ends_at_its_deadline_and_the_next_is_made() {
-        let canned = Canned::new();
-        let kind = kind(&canned);
-        let at = now();
-        let token = mint("k1", TestKey::One, claims(ISSUER, at));
-
-        canned.now(Does::Hangs);
-        let began = tokio::time::Instant::now();
-        let refused = kind.verify(&token, at).await.unwrap_err();
-        assert_eq!(refused.reason, Reason::Unavailable);
-        assert!(refused.detail.contains("did not answer within 30 s"), "{refused}");
-        assert_eq!(began.elapsed().as_secs(), FETCH_DEADLINE.as_secs());
-
-        // a caller hangs up on the next one: it too ends by itself, and holds up nobody after its deadline
-        assert!(tokio::time::timeout(Duration::from_secs(1), kind.verify(&token, at)).await.is_err(), "hung up");
-        assert_eq!(canned.asked(), 2);
-        tokio::time::sleep(FETCH_DEADLINE).await;
-        canned.now(Does::Answers);
-        kind.verify(&token, at).await.expect("the issuer answers, and nothing is still in the way");
-        assert_eq!(canned.asked(), 4);
-    }
+    // That a fetch which never answers ends at its deadline, and the next
+    // is then made, is tested beside the deadline itself (`src/rs256.rs`):
+    // it is kept on the system's clock, which no test here can move.
 
     #[tokio::test]
     async fn a_fetcher_that_panics_is_a_failed_fetch_and_holds_up_nobody() {
@@ -1036,5 +1018,298 @@ mod left_running {
         // which is now spent, by a fetch that was made
         assert_eq!(block_on(kind.verify(&mint("k9", TestKey::One, claims(ISSUER, at)), at)).unwrap_err().reason, Reason::UnknownKey);
         assert_eq!(canned.asked(), 5);
+    }
+}
+
+// ── a claim that is there and not of its type ──────────────────────────
+
+mod shapes {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_claim_that_is_present_and_not_of_its_type_is_refused_as_malformed() {
+        let issuer = LocalIssuer::start("k1").await;
+        let kind = Oidc::generic("logto", &issuer.url, AUDIENCE).unwrap();
+        let at = now();
+        kind.verify(&mint("k1", TestKey::One, claims(&issuer.url, at)), at).await.expect("as it is, the token is good");
+        let wrong: [(&str, Value); 20] = [
+            ("nbf", json!("99999999999")),
+            ("nbf", json!(at.to_string())),
+            ("nbf", json!({ "a": 1 })),
+            ("nbf", json!([at])),
+            ("nbf", json!(true)),
+            ("nbf", Value::Null),
+            ("aud", json!(5)),
+            ("aud", json!({ "a": AUDIENCE })),
+            ("aud", json!(true)),
+            ("aud", Value::Null),
+            ("aud", json!([AUDIENCE, 5])),
+            ("aud", json!([[AUDIENCE]])),
+            ("exp", json!((at + 600).to_string())),
+            ("exp", json!(at as f64 + 600.5)),
+            ("exp", Value::Null),
+            ("iat", json!((at - 5).to_string())),
+            ("iat", json!(true)),
+            ("sub", json!(5)),
+            ("sub", json!(["user-1"])),
+            ("org_id", json!(5)),
+        ];
+        for (claim, value) in wrong {
+            let token = mint("k1", TestKey::One, with(claims(&issuer.url, at), claim, value.clone()));
+            let refused = kind.verify(&token, at).await.expect_err(&format!("`{claim}`: {value} is accepted"));
+            assert_eq!(refused.reason, Reason::Malformed, "`{claim}`: {value}: {refused}");
+        }
+        // an `iss` that is no string names no issuer at all: no kind takes the token
+        let token = mint("k1", TestKey::One, with(claims(&issuer.url, at), "iss", json!([issuer.url])));
+        assert_eq!(reason(&kind, &token, at).await, Reason::NotThisKind);
+    }
+
+    #[tokio::test]
+    async fn the_client_an_issuer_names_is_a_string_or_the_token_is_malformed() {
+        let issuer = LocalIssuer::start_at("/user_management/client_x", "k1").await;
+        let base = issuer.url.trim_end_matches("/user_management/client_x").to_string();
+        let kind = Oidc::workos("client_x", Some(&base)).unwrap();
+        let at = now();
+        let good = json!({ "iss": issuer.url, "client_id": "client_x", "sub": "user_01", "exp": at + 600, "iat": at - 5 });
+        kind.verify(&mint("k1", TestKey::One, good.clone()), at).await.expect("as it is, the token is good");
+        for value in [json!(5), json!(["client_x"]), json!({ "id": "client_x" }), Value::Null, json!(true)] {
+            let token = mint("k1", TestKey::One, with(good.clone(), "client_id", value.clone()));
+            assert_eq!(reason(&kind, &token, at).await, Reason::Malformed, "`client_id`: {value}");
+        }
+        // another client's is still the wrong audience, and none at all is as it was
+        let token = mint("k1", TestKey::One, with(good.clone(), "client_id", json!("client_y")));
+        assert_eq!(reason(&kind, &token, at).await, Reason::WrongAudience);
+        let mut none = good.clone();
+        none.as_object_mut().unwrap().remove("client_id");
+        assert_eq!(reason(&kind, &mint("k1", TestKey::One, none), at).await, Reason::WrongAudience);
+    }
+
+    #[tokio::test]
+    async fn an_nbf_that_is_a_number_is_read_as_one_whatever_number_it_is() {
+        let issuer = LocalIssuer::start("k1").await;
+        let kind = Oidc::generic("logto", &issuer.url, AUDIENCE).unwrap();
+        let at = now();
+        let with_nbf = |nbf: Value| mint("k1", TestKey::One, with(claims(&issuer.url, at), "nbf", nbf));
+        for ahead in [json!(at + 1), json!(at as f64 + 0.5), json!(at as f64 + 100.5), json!(u64::MAX), json!(1e300)] {
+            assert_eq!(reason(&kind, &with_nbf(ahead.clone()), at).await, Reason::NotYetValid, "{ahead}");
+        }
+        for reached in [json!(at), json!(at - 1), json!(at as f64 - 0.5), json!(0), json!(-5), json!(-1e300)] {
+            kind.verify(&with_nbf(reached.clone()), at).await.unwrap_or_else(|refused| panic!("{reached}: {refused}"));
+        }
+    }
+}
+
+// ── one key id, more than one key ──────────────────────────────────────
+
+mod twice {
+    use plexus_credentials::rs256::MAX_KEYS_PER_ID;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn with_a_key_id_twice_in_the_key_set_a_token_of_either_key_verifies() {
+        let issuer = LocalIssuer::start("k1").await;
+        issuer.publish(&[("k1", TestKey::One), ("k1", TestKey::Two)]);
+        let kind = Oidc::generic("logto", &issuer.url, AUDIENCE).unwrap();
+        let at = now();
+        for key in [TestKey::One, TestKey::Two, TestKey::One] {
+            let principal = kind.verify(&mint("k1", key, claims(&issuer.url, at)), at).await.expect("one of the keys under `k1`");
+            assert_eq!(principal, "oidc:logto/user-1");
+        }
+        assert_eq!(issuer.jwks_fetches(), 1, "both from the one fetch");
+        // the other order, and a key under the id that is not the token's: still its signature
+        issuer.publish(&[("k1", TestKey::Two), ("k1", TestKey::Two), ("k2", TestKey::One)]);
+        kind.issuer().refetch_next();
+        assert_eq!(reason(&kind, &mint("k1", TestKey::One, claims(&issuer.url, at)), at).await, Reason::Signature);
+        kind.verify(&mint("k1", TestKey::Two, claims(&issuer.url, at)), at).await.expect("key two, under `k1` twice");
+        // a claim that is wrong is refused for what it is, whichever of the keys signed
+        for key in [TestKey::One, TestKey::Two] {
+            issuer.publish(&[("k1", TestKey::One), ("k1", TestKey::Two)]);
+            kind.issuer().refetch_next();
+            let expired = mint("k1", key, with(claims(&issuer.url, at), "exp", json!(at - 1)));
+            assert_eq!(reason(&kind, &expired, at).await, Reason::Expired);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_more_keys_under_one_id_are_tried_than_the_stated_few() {
+        assert_eq!(MAX_KEYS_PER_ID, 4);
+        let issuer = LocalIssuer::start("k1").await;
+        let mut published = vec![("k1", TestKey::Two); MAX_KEYS_PER_ID];
+        published.push(("k1", TestKey::One));
+        issuer.publish(&published);
+        let kind = Oidc::generic("logto", &issuer.url, AUDIENCE).unwrap();
+        let at = now();
+        kind.verify(&mint("k1", TestKey::Two, claims(&issuer.url, at)), at).await.expect("among the first few");
+        assert_eq!(reason(&kind, &mint("k1", TestKey::One, claims(&issuer.url, at)), at).await, Reason::Signature, "the fifth under one id is not held");
+        // the last of the few is tried
+        let mut published = vec![("k1", TestKey::Two); MAX_KEYS_PER_ID - 1];
+        published.push(("k1", TestKey::One));
+        issuer.publish(&published);
+        kind.issuer().refetch_next();
+        kind.verify(&mint("k1", TestKey::One, claims(&issuer.url, at)), at).await.expect("the fourth under one id");
+    }
+}
+
+// ── a fetch that ended without an answer ───────────────────────────────
+
+mod lost {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use plexus_credentials::rs256::{Document, Fetch, Fetching, Issuer};
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    const ISSUER: &str = "https://issuer.example";
+
+    /// An issuer with no network behind it: its two documents from memory,
+    /// each after a wait.
+    struct Canned {
+        wait: Mutex<Duration>,
+        kid: Mutex<&'static str>,
+        asked: AtomicUsize,
+    }
+
+    impl Canned {
+        fn new(wait: Duration) -> Arc<Self> {
+            Arc::new(Self { wait: Mutex::new(wait), kid: Mutex::new("k1"), asked: AtomicUsize::new(0) })
+        }
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Fetch for Canned {
+        fn fetch<'a>(&'a self, url: &'a url::Url) -> Fetching<'a> {
+            Box::pin(async move {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let wait = *self.wait.lock().unwrap();
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+                let body = if url.path().ends_with("/openid-configuration") {
+                    json!({ "issuer": ISSUER, "jwks_uri": format!("{ISSUER}/jwks.json") }).to_string()
+                } else {
+                    let mut jwk: Value = serde_json::from_str(include_str!("fixtures/key-1.jwk.json")).unwrap();
+                    jwk["kid"] = json!(*self.kid.lock().unwrap());
+                    json!({ "keys": [jwk] }).to_string()
+                };
+                Ok(Document { body, cache_control: None })
+            })
+        }
+    }
+
+    /// The kind over the canned issuer, with the interval between tries
+    /// after a failed fetch as it is unless said: a minute.
+    fn kind(canned: &Arc<Canned>) -> Oidc {
+        Oidc::over("logto", Issuer::new(ISSUER, AUDIENCE).unwrap().fetched_by(canned.clone())).unwrap()
+    }
+
+    #[test]
+    fn a_fetch_dropped_with_its_runtime_is_no_failed_fetch_and_the_next_verification_asks_again() {
+        let canned = Canned::new(Duration::from_millis(300));
+        let kind = kind(&canned);
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(ISSUER, at));
+        {
+            // a runtime of a connection's own, gone with the fetch it began still on its way
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let hung_up = runtime.block_on(async { tokio::time::timeout(Duration::from_millis(50), kind.verify(&token, at)).await.is_err() });
+            assert!(hung_up);
+        }
+        assert_eq!(canned.asked(), 1, "the fetch had begun, and ended with its runtime");
+
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let principal = runtime.block_on(kind.verify(&token, at)).expect("the issuer is asked again, at once");
+        assert_eq!(principal, "oidc:logto/user-1");
+        assert_eq!(canned.asked(), 3, "discovery and the key set, asked again");
+    }
+
+    #[test]
+    fn a_fetch_for_an_unknown_key_id_dropped_with_its_runtime_does_not_spend_the_allowance() {
+        let canned = Canned::new(Duration::ZERO);
+        let kind = kind(&canned);
+        let at = now();
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(kind.verify(&mint("k1", TestKey::One, claims(ISSUER, at)), at)).expect("the issuer is there");
+        assert_eq!(canned.asked(), 2);
+
+        *canned.wait.lock().unwrap() = Duration::from_millis(300);
+        {
+            let gone = Builder::new_current_thread().enable_all().build().unwrap();
+            let unknown = mint("k9", TestKey::One, claims(ISSUER, at));
+            assert!(gone.block_on(async { tokio::time::timeout(Duration::from_millis(50), kind.verify(&unknown, at)).await.is_err() }));
+        }
+        assert_eq!(canned.asked(), 3);
+
+        // the issuer rotates `k2` in: the token that names it still has its one refetch, and the keys held are still good
+        *canned.wait.lock().unwrap() = Duration::ZERO;
+        runtime.block_on(kind.verify(&mint("k1", TestKey::One, claims(ISSUER, at)), at)).expect("the held keys still verify");
+        assert_eq!(canned.asked(), 3, "and nothing was fetched for a key that is held");
+        *canned.kid.lock().unwrap() = "k2";
+        runtime.block_on(kind.verify(&mint("k2", TestKey::One, claims(ISSUER, at)), at)).expect("found by a fetch of its own");
+        assert_eq!(canned.asked(), 5);
+        // which is now spent, by a fetch that was made
+        let refused = runtime.block_on(kind.verify(&mint("k9", TestKey::One, claims(ISSUER, at)), at)).unwrap_err();
+        assert_eq!(refused.reason, Reason::UnknownKey);
+        assert_eq!(canned.asked(), 5);
+    }
+
+    #[test]
+    fn whoever_waited_for_a_fetch_that_was_dropped_makes_it_themselves() {
+        let canned = Canned::new(Duration::from_millis(400));
+        let kind = Arc::new(kind(&canned));
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(ISSUER, at));
+
+        // a runtime begins the fetch and is gone 150 ms into it
+        let (theirs, begun) = (kind.clone(), token.clone());
+        let gone = std::thread::spawn(move || {
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async { tokio::time::timeout(Duration::from_millis(150), theirs.verify(&begun, at)).await.is_err() })
+        });
+        // meanwhile another runtime's caller waits behind it, with nothing held to verify with
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(canned.asked(), 1, "the first fetch is on its way");
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let principal = runtime.block_on(kind.verify(&token, at)).expect("it is not refused for a fetch nobody finished");
+        assert_eq!(principal, "oidc:logto/user-1");
+        assert!(gone.join().unwrap());
+        assert_eq!(canned.asked(), 3, "one fetch begun and dropped, one made");
+    }
+
+    #[test]
+    fn the_fetcher_over_http_on_a_runtime_with_no_io_is_a_failed_fetch_that_says_so_and_takes_nothing_down() {
+        let kind = Oidc::generic("logto", "http://127.0.0.1:9", AUDIENCE).unwrap();
+        let at = now();
+        let token = mint("k1", TestKey::One, claims("http://127.0.0.1:9", at));
+        let runtime = Builder::new_current_thread().build().unwrap();
+        for _ in 0..3 {
+            let refused = runtime.block_on(kind.verify(&token, at)).unwrap_err();
+            assert_eq!(refused.reason, Reason::Unavailable, "{refused}");
+            assert!(refused.detail.contains("the fetcher panicked"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn on_a_runtime_built_without_time_a_token_verifies_and_nothing_panics() {
+        let canned = Canned::new(Duration::ZERO);
+        let kind = kind(&canned);
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(ISSUER, at));
+        // no `enable_time`, no `enable_all`: a timer of the runtime's would panic here
+        let runtime = Builder::new_current_thread().build().unwrap();
+        for _ in 0..2 {
+            assert_eq!(runtime.block_on(kind.verify(&token, at)).expect("verified, with no timer"), "oidc:logto/user-1");
+        }
+        assert_eq!(canned.asked(), 2, "one fetch, as on any runtime");
+        // and so on a runtime of several threads
+        let canned = Canned::new(Duration::ZERO);
+        let kind = self::kind(&canned);
+        let runtime = Builder::new_multi_thread().worker_threads(2).build().unwrap();
+        runtime.block_on(kind.verify(&token, at)).expect("verified, with no timer");
     }
 }

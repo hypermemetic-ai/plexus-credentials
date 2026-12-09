@@ -11,11 +11,21 @@
 //!   (`<issuer>/.well-known/openid-configuration`) names itself as the
 //!   issuer and a `jwks_uri` that is `https` or on the issuer's own origin;
 //!   the token's `kid` is one of the RSA signature keys published there.
-//! - The signature.
+//! - The signature. A key set that publishes more than one key under the
+//!   token's `kid` has each of them tried, the first [`MAX_KEYS_PER_ID`]
+//!   (four) in the order published; a key under an id past those is not
+//!   held.
 //! - The claims, with no leeway: `sub`, `iss`, `exp` and `iat` are present;
 //!   `exp` is not behind the time; `nbf`, when present, and `iat` are not
 //!   ahead of it; the audience is the one configured (in `aud`, or in
 //!   `client_id` for an issuer that names it there); `iss` is the issuer.
+//! - The claims' types. A claim that is read and is there, but is not of
+//!   its type, refuses the token as [`Reason::Malformed`]; it is never
+//!   passed over as if it were absent. `sub` and `iss` are strings; `exp`
+//!   and `iat` whole numbers; `nbf` a number (a fraction counts: a token is
+//!   not yet valid half a second before its `nbf`); `aud` a string or a
+//!   list of strings; `client_id`, where the audience is read from it, a
+//!   string. `null` is of no claim's type.
 //!
 //! # The keys are cached
 //!
@@ -89,6 +99,32 @@
 //! runtime to leave it with (a fetcher of the application's own, on
 //! another executor), the fetch is its caller's and ends with it: an
 //! abandoned one counts for nothing, and the next token starts another.
+//!
+//! # A fetch that ended without an answer
+//!
+//! A fetch that failed is one the issuer answered badly, or did not answer
+//! by the deadline, or whose fetcher panicked. A fetch whose task was
+//! dropped before any of that (the runtime it ran on was shut down, as a
+//! runtime made for one connection is) has no answer, and is not a failed
+//! fetch: nothing is written down but why, no interval starts, an unknown
+//! `kid`'s refetch is not spent, and the next verification, on whatever
+//! runtime, asks the issuer again. The cost is that where runtimes come
+//! and go with callers, a caller that goes mid-fetch costs the issuer one
+//! request begun, with no interval between them: an application built that
+//! way limits its callers before the kind is asked.
+//!
+//! # The deadline needs no timer of the runtime
+//!
+//! [`FETCH_DEADLINE`] is kept by a thread of the fetch's own that waits on
+//! the system's clock and ends with the fetch, so it holds on any tokio
+//! runtime, one built without `enable_time` included, and a runtime whose
+//! time is paused does not move it. Nothing here asks the runtime for a
+//! timer. (A fetch with no deadline could hold up every later one for
+//! good, and a deadline that needed the runtime's timer panicked where
+//! there was none; so it needs neither.) If that thread cannot be started
+//! the fetch is not made, and counts as failed. [`Http`] itself needs a
+//! runtime with IO and time (`enable_all`): on one without, it panics in
+//! the fetch's task, which is a failed fetch that says so.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -223,6 +259,11 @@ pub const FAILED_FETCH_INTERVAL: Duration = Duration::from_secs(60);
 /// that hangs.
 pub const FETCH_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How many keys published under one `kid` are held, and tried against a
+/// token that names it: the first so many, in the order the key set lists
+/// them. An issuer publishes one; two while it rotates a key carelessly.
+pub const MAX_KEYS_PER_ID: usize = 4;
+
 fn ttl_from_cache_control(cache_control: Option<&str>) -> Duration {
     let Some(cc) = cache_control else {
         return MAX_TTL;
@@ -254,9 +295,20 @@ fn admit_key(jwk: &Jwk) -> Option<(String, DecodingKey)> {
     DecodingKey::from_jwk(jwk).ok().map(|key| (kid, key))
 }
 
-fn parse_jwks(body: &str) -> Result<HashMap<String, DecodingKey>, String> {
+/// The keys held, by the `kid` each is published under: one or more, and
+/// [`MAX_KEYS_PER_ID`] at most.
+type Keys = HashMap<String, Vec<DecodingKey>>;
+
+fn parse_jwks(body: &str) -> Result<Keys, String> {
     let set: JwkSet = serde_json::from_str(body).map_err(|e| format!("the key set does not parse: {e}"))?;
-    Ok(set.keys.iter().filter_map(admit_key).collect())
+    let mut keys = Keys::new();
+    for (kid, key) in set.keys.iter().filter_map(admit_key) {
+        let under = keys.entry(kid).or_default();
+        if under.len() < MAX_KEYS_PER_ID {
+            under.push(key);
+        }
+    }
+    Ok(keys)
 }
 
 /// A discovery document may not point at an arbitrary host: `jwks_uri` is
@@ -272,7 +324,7 @@ fn trusted_jwks_uri(issuer: &Url, jwks_uri: &Url) -> bool {
 // ── The issuer ─────────────────────────────────────────────────────────
 
 struct Cache {
-    keys: HashMap<String, DecodingKey>,
+    keys: Keys,
     /// When the keys were last fetched; `None` when never.
     fetched_at: Option<Instant>,
     ttl: Duration,
@@ -356,6 +408,8 @@ pub struct Issuer {
     fetch: Arc<dyn Fetch>,
     held_for: Duration,
     retry_after: Duration,
+    /// [`FETCH_DEADLINE`]; another only in this module's tests.
+    deadline: Duration,
     shared: Arc<Shared>,
 }
 
@@ -397,6 +451,7 @@ impl Issuer {
             fetch: Arc::new(Http::new()),
             held_for: HELD_KEYS_MAX_AGE,
             retry_after: FAILED_FETCH_INTERVAL,
+            deadline: FETCH_DEADLINE,
             shared: Arc::new(Shared {
                 cache: Mutex::new(Cache {
                     keys: HashMap::new(),
@@ -514,8 +569,8 @@ impl Issuer {
         if !fresh {
             self.refresh(generation, false).await;
         }
-        let key = match self.key(&kid)? {
-            Some(key) => key,
+        let keys = match self.key(&kid)? {
+            Some(keys) => keys,
             None => {
                 // The one refetch an unknown `kid` is allowed: the issuer
                 // may have rotated a key in since the last fetch. Nothing
@@ -534,30 +589,59 @@ impl Issuer {
         signature_only.validate_nbf = false;
         signature_only.validate_aud = false;
         signature_only.required_spec_claims.clear();
-        let claims = decode::<Claims>(token, &key, &signature_only)
-            .map_err(|e| match e.kind() {
-                jsonwebtoken::errors::ErrorKind::InvalidSignature => {
-                    Refused::new(Reason::Signature, "token: the signature does not verify")
+        // Each key published under the token's `kid`, a few at most, until
+        // one verifies it. A token no key verifies is refused for its
+        // signature, unless a key found something else wrong with it.
+        let mut refused = None;
+        let mut verified = None;
+        for key in &keys {
+            match decode::<Claims>(token, key, &signature_only) {
+                Ok(decoded) => {
+                    verified = Some(decoded.claims);
+                    break;
                 }
-                _ => bad(e.to_string()),
-            })?
-            .claims;
+                Err(e) if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::InvalidSignature) => {}
+                Err(e) => refused = refused.or(Some(bad(e.to_string()))),
+            }
+        }
+        let Some(claims) = verified else {
+            return Err(refused.unwrap_or_else(|| Refused::new(Reason::Signature, "token: the signature does not verify")));
+        };
 
         if claims.exp < at {
             return Err(Refused::new(Reason::Expired, "token: `exp` is in the past"));
         }
-        let nbf = claims.extra.get("nbf").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
-        if nbf.is_some_and(|nbf| nbf > at) {
-            return Err(Refused::new(Reason::NotYetValid, "token: `nbf` is in the future"));
+        // A claim that is there and is not of its type is never passed
+        // over as if it were absent: the token is malformed.
+        match claims.extra.get("nbf") {
+            None => {}
+            Some(Value::Number(nbf)) => {
+                // Whole or not, in an `i64` or past it: ahead of the time
+                // is ahead of it.
+                let ahead = match nbf.as_i64() {
+                    Some(nbf) => nbf > at,
+                    None => nbf.as_f64().is_none_or(|nbf| nbf > at as f64),
+                };
+                if ahead {
+                    return Err(Refused::new(Reason::NotYetValid, "token: `nbf` is in the future"));
+                }
+            }
+            Some(_) => return Err(bad("`nbf` is not a number".into())),
         }
         let wrong_audience = || Refused::new(Reason::WrongAudience, "token: not for this audience");
         match self.audience_claim {
             AudienceClaim::Aud => {
-                let aud = claims.extra.get("aud").ok_or_else(|| bad("no `aud`".into()))?;
-                let named = match aud {
+                let named = match claims.extra.get("aud").ok_or_else(|| bad("no `aud`".into()))? {
                     Value::String(one) => *one == self.audience,
-                    Value::Array(many) => many.iter().any(|a| a.as_str() == Some(self.audience.as_str())),
-                    _ => false,
+                    Value::Array(many) => {
+                        let mut named = false;
+                        for one in many {
+                            let one = one.as_str().ok_or_else(|| bad("`aud` lists a value that is not a string".into()))?;
+                            named |= one == self.audience;
+                        }
+                        named
+                    }
+                    _ => return Err(bad("`aud` is neither a string nor a list of strings".into())),
                 };
                 if !named {
                     return Err(wrong_audience());
@@ -568,10 +652,12 @@ impl Issuer {
         if claims.iss != self.url.as_str() && claims.iss != self.name() {
             return Err(Refused::new(Reason::WrongIssuer, "token: `iss` is not this issuer"));
         }
-        if self.audience_claim == AudienceClaim::ClientId
-            && claims.extra.get("client_id").and_then(Value::as_str) != Some(self.audience.as_str())
-        {
-            return Err(wrong_audience());
+        if self.audience_claim == AudienceClaim::ClientId {
+            match claims.extra.get("client_id") {
+                Some(Value::String(client)) if *client == self.audience => {}
+                Some(Value::String(_)) | None => return Err(wrong_audience()),
+                Some(_) => return Err(bad("`client_id` is not a string".into())),
+            }
         }
         if claims.iat > at {
             return Err(Refused::new(Reason::NotYetValid, "token: `iat` is in the future"));
@@ -583,10 +669,10 @@ impl Issuer {
         Ok(Verified { subject: claims.sub, expires: claims.exp })
     }
 
-    /// The held key named `kid`, when the held keys may be used at all:
-    /// never fetched, or fetched longer ago than the stated age with every
-    /// fetch since failing, they verify nothing.
-    fn key(&self, kid: &str) -> Result<Option<DecodingKey>, Refused> {
+    /// The held keys published as `kid`, when the held keys may be used at
+    /// all: never fetched, or fetched longer ago than the stated age with
+    /// every fetch since failing, they verify nothing.
+    fn key(&self, kid: &str) -> Result<Option<Vec<DecodingKey>>, Refused> {
         let cache = self.shared.cache.lock().unwrap();
         if cache.trusted(self.held_for) {
             return Ok(cache.keys.get(kid).cloned());
@@ -650,6 +736,7 @@ impl Issuer {
             held_for: self.held_for,
             kid_miss,
         };
+        let deadline = self.deadline;
         match tokio::runtime::Handle::try_current() {
             // Its own task, holding the flight to its end. This caller
             // waits for it; dropped, it leaves the task running.
@@ -659,10 +746,7 @@ impl Issuer {
                         // Dropped before the flight is let go, whatever
                         // ends the task.
                         let mut unsettled = Unsettled(Some(&flown));
-                        let fetched = match tokio::time::timeout(FETCH_DEADLINE, flown.fetch_keys()).await {
-                            Ok(fetched) => fetched,
-                            Err(_) => Err(format!("the issuer did not answer within {} s", FETCH_DEADLINE.as_secs())),
-                        };
+                        let fetched = within(deadline, flown.fetch_keys()).await;
                         unsettled.0 = None;
                         flown.settle(fetched);
                         drop(flight);
@@ -691,18 +775,57 @@ struct Flight {
     kid_miss: bool,
 }
 
-/// A fetch running as its own task that has not been written down yet. If
-/// the task ends without that (its fetcher panicked, or the runtime is
-/// going away), it is written down as failed, so that it is not tried again
-/// for every token.
+/// A fetch running as its own task that has not been written down yet,
+/// for the task ending without that.
+///
+/// Its fetcher panicked: that is how this fetch ended, and it is written
+/// down as failed, so that it is not tried again for every token. The task
+/// was dropped (its runtime is going away): the fetch has no end. It is no
+/// failed fetch, nothing of it is counted, and the next verification asks
+/// the issuer again.
 struct Unsettled<'a>(Option<&'a Flight>);
 
 impl Drop for Unsettled<'_> {
     fn drop(&mut self) {
-        if let Some(flown) = self.0.take() {
-            flown.settle(Err("the fetch did not come to an end".to_string()));
+        let Some(flown) = self.0.take() else { return };
+        if std::thread::panicking() {
+            flown.settle(Err("the fetcher panicked before the issuer answered".to_string()));
+        } else {
+            flown.lost();
         }
     }
+}
+
+/// `work`, or why not once `limit` has passed without its end.
+///
+/// The limit is kept by a thread of its own on the system's clock, never by
+/// a timer of the runtime: a runtime built without one would panic at the
+/// asking. The thread ends as soon as `work` does, or is dropped.
+async fn within<T>(limit: Duration, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let (ended, waiting) = std::sync::mpsc::channel::<()>();
+    let (passed, mut late) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
+        .name("plexus-credentials: a fetch's deadline".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            // Woken early when `ended` is dropped: the work is over.
+            if waiting.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let _ = passed.send(());
+            }
+        })
+        .map_err(|e| format!("the fetch was not made: no deadline could be kept for it ({e})"))?;
+    let mut work = std::pin::pin!(work);
+    let done = std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(done) = work.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(done));
+        }
+        // Told so, or the thread is gone without a word: either way
+        // nothing keeps the deadline any longer, and the work ends here.
+        Pin::new(&mut late).poll(cx).map(|_| None)
+    })
+    .await;
+    drop(ended);
+    done.unwrap_or_else(|| Err(format!("the issuer did not answer within {} s", limit.as_secs_f32())))
 }
 
 impl Flight {
@@ -710,8 +833,17 @@ impl Flight {
         self.issuer.as_str().trim_end_matches('/')
     }
 
+    /// Write down that the fetch has no end: why, for whoever is refused
+    /// meanwhile, and nothing else. It is not a fetch that failed, so no
+    /// interval starts, nothing an unknown `kid` is allowed is spent, and
+    /// whoever waited for it makes the fetch themselves.
+    fn lost(&self) {
+        let mut cache = self.shared.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.last_error = Some("the last fetch was dropped with its runtime before the issuer answered".to_string());
+    }
+
     /// Write down how the fetch ended.
-    fn settle(&self, fetched: Result<(HashMap<String, DecodingKey>, Duration), String>) {
+    fn settle(&self, fetched: Result<(Keys, Duration), String>) {
         let mut cache = self.shared.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.generation += 1;
         if self.kid_miss {
@@ -741,7 +873,7 @@ impl Flight {
     /// asked at every fetch: an address learned earlier is never asked
     /// behind its back, so keys are only ever replaced by what the issuer
     /// names today.
-    async fn fetch_keys(&self) -> Result<(HashMap<String, DecodingKey>, Duration), String> {
+    async fn fetch_keys(&self) -> Result<(Keys, Duration), String> {
         let jwks_uri = self.discover().await?;
         let doc = self.fetch.fetch(&jwks_uri).await.map_err(|e| format!("the issuer's keys could not be fetched: {e}"))?;
         let keys = parse_jwks(&doc.body)?;
@@ -803,7 +935,7 @@ mod tests {
     #[test]
     fn keys_are_due_at_their_own_time_or_half_their_age_whichever_is_first() {
         let fetched = |ago: u64, ttl: u64| Cache {
-            keys: HashMap::new(),
+            keys: Keys::new(),
             fetched_at: Instant::now().checked_sub(Duration::from_secs(ago)),
             ttl: Duration::from_secs(ttl),
             refetch: false,
@@ -825,6 +957,137 @@ mod tests {
         // never fetched, or told to fetch: due
         assert!(!Cache { fetched_at: None, ..fetched(0, 3600) }.fresh(age));
         assert!(!Cache { refetch: true, ..fetched(1, 3600) }.fresh(age));
+    }
+
+    // ── the deadline, on the system's clock ────────────────────────────
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const ISSUER: &str = "https://issuer.example";
+
+    /// An issuer with no network behind it, that answers or never does.
+    struct Canned {
+        hangs: AtomicBool,
+        asked: AtomicUsize,
+    }
+
+    impl Fetch for Canned {
+        fn fetch<'a>(&'a self, url: &'a Url) -> Fetching<'a> {
+            Box::pin(async move {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                if self.hangs.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                let body = if url.path().ends_with("/openid-configuration") {
+                    format!(r#"{{"issuer":"{ISSUER}","jwks_uri":"{ISSUER}/jwks.json"}}"#)
+                } else {
+                    let jwk = include_str!("../tests/fixtures/key-1.jwk.json").replacen('{', r#"{"kid":"k1","#, 1);
+                    format!(r#"{{"keys":[{jwk}]}}"#)
+                };
+                Ok(Document { body, cache_control: None })
+            })
+        }
+    }
+
+    fn hanging(deadline: Duration) -> (Arc<Canned>, Issuer) {
+        let canned = Arc::new(Canned { hangs: AtomicBool::new(true), asked: AtomicUsize::new(0) });
+        let mut issuer = Issuer::new(ISSUER, "https://studio.example").unwrap().fetched_by(canned.clone()).retrying_after(Duration::ZERO);
+        issuer.deadline = deadline;
+        (canned, issuer)
+    }
+
+    fn unavailable(issuer: &Issuer) -> String {
+        let refused = issuer.key("k1").map(|keys| keys.map(|keys| keys.len())).expect_err("nothing is held");
+        assert_eq!(refused.reason, Reason::Unavailable);
+        refused.detail
+    }
+
+    #[test]
+    fn the_deadline_unless_said_is_thirty_seconds() {
+        assert_eq!(FETCH_DEADLINE, Duration::from_secs(30));
+        assert_eq!(Issuer::new(ISSUER, "a").unwrap().deadline, FETCH_DEADLINE);
+    }
+
+    /// On each runtime: one with a timer, one built without, and one whose
+    /// time is paused, which a deadline on the runtime's clock would never
+    /// reach (nothing here sleeps on it).
+    #[test]
+    fn a_fetch_that_never_answers_ends_at_its_deadline_and_the_next_is_made_with_or_without_a_timer() {
+        type Build = fn() -> tokio::runtime::Runtime;
+        let builders: [(&str, Build); 3] = [
+            ("with time", || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()),
+            ("without time", || tokio::runtime::Builder::new_current_thread().build().unwrap()),
+            ("several threads, without time", || tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap()),
+        ];
+        for (which, build) in builders {
+            let runtime = build();
+            let (canned, issuer) = hanging(Duration::from_millis(200));
+            let began = Instant::now();
+            runtime.block_on(issuer.refresh(0, false));
+            let took = began.elapsed();
+            assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5), "{which}: {took:?}");
+            assert!(unavailable(&issuer).contains("did not answer within 0.2 s"), "{which}: {}", unavailable(&issuer));
+            assert_eq!(canned.asked.load(Ordering::SeqCst), 1, "{which}");
+            {
+                let cache = issuer.shared.cache.lock().unwrap();
+                assert!(cache.failed_at.is_some() && cache.generation == 1, "{which}: it is a fetch that failed");
+            }
+            assert!(issuer.shared.flight.try_lock().is_ok(), "{which}: nothing is still in the way");
+
+            // the next is made, and answered
+            canned.hangs.store(false, Ordering::SeqCst);
+            runtime.block_on(issuer.refresh(1, false));
+            assert_eq!(issuer.key("k1").map(|keys| keys.map(|keys| keys.len())), Ok(Some(1)), "{which}");
+            assert_eq!(canned.asked.load(Ordering::SeqCst), 3, "{which}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_never_answers_ends_at_its_deadline_after_its_caller_hung_up() {
+        let (canned, issuer) = hanging(Duration::from_millis(300));
+        assert!(tokio::time::timeout(Duration::from_millis(50), issuer.refresh(0, false)).await.is_err(), "hung up");
+        assert!(issuer.shared.flight.try_lock().is_err(), "the fetch goes on without its caller");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(unavailable(&issuer).contains("did not answer within"));
+        assert!(issuer.shared.flight.try_lock().is_ok(), "and ended by itself, holding up nobody");
+        assert_eq!(canned.asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runtime_whose_time_is_paused_does_not_move_the_deadline() {
+        let (_canned, issuer) = hanging(Duration::from_millis(200));
+        let began = Instant::now();
+        issuer.refresh(0, false).await;
+        assert!(began.elapsed() >= Duration::from_millis(200), "by the system's clock");
+        assert!(unavailable(&issuer).contains("did not answer within"));
+    }
+
+    #[tokio::test]
+    async fn work_that_ends_inside_its_limit_is_answered_and_its_deadline_thread_ends_with_it() {
+        let threads = || std::fs::read_dir("/proc/self/task").map(|tasks| tasks.count()).unwrap_or(0);
+        let before = threads();
+        for _ in 0..50 {
+            assert_eq!(within(Duration::from_secs(3600), async { Ok::<_, String>(7) }).await, Ok(7));
+        }
+        // work that is dropped lets its thread go too
+        for _ in 0..50 {
+            let work = within(Duration::from_secs(3600), std::future::pending::<Result<(), String>>());
+            assert!(tokio::time::timeout(Duration::from_millis(1), work).await.is_err());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(threads() < before + 20, "an hour's deadline a call, and none of the hundred threads is left: {} then, {} now", before, threads());
+        assert_eq!(within(Duration::from_millis(20), std::future::pending::<Result<(), String>>()).await, Err("the issuer did not answer within 0.02 s".to_string()));
+    }
+
+    #[test]
+    fn a_key_id_published_more_than_once_holds_the_first_few_in_order() {
+        let jwk = |kid: &str, which: &str| which.replacen('{', &format!(r#"{{"kid":"{kid}","#), 1);
+        let (one, two) = (include_str!("../tests/fixtures/key-1.jwk.json"), include_str!("../tests/fixtures/key-2.jwk.json"));
+        let mut listed: Vec<String> = (0..MAX_KEYS_PER_ID + 3).map(|_| jwk("k1", one)).collect();
+        listed.push(jwk("k2", two));
+        let keys = parse_jwks(&format!(r#"{{"keys":[{}]}}"#, listed.join(","))).unwrap();
+        assert_eq!(keys["k1"].len(), MAX_KEYS_PER_ID);
+        assert_eq!(keys["k2"].len(), 1);
     }
 
     #[test]
