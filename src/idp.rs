@@ -6,6 +6,9 @@
 //! any other form is refused, so that one person has one principal.
 //!
 //! How a token is verified is [`crate::rs256`]'s to say.
+//!
+//! The principal names no issuer: an application trusts one plexus-idp.
+//! [`Idp::distinct`] refuses two, where it is shown both.
 
 use crate::rs256::Issuer;
 use crate::{BadConfig, Kind, Reason, Refused, Verifying};
@@ -35,6 +38,33 @@ impl Idp {
     /// The kind over an issuer already configured.
     pub fn over(issuer: Issuer) -> Self {
         Self { issuer }
+    }
+
+    /// Whether `kinds`, the plexus-idp kinds an application is about to
+    /// verify with, are all one issuer's. An `idp:<uuid>` principal names
+    /// no issuer, so a second plexus-idp could mint the UUID of anybody at
+    /// the first: two issuers are refused, naming both. One issuer twice
+    /// (for two audiences) passes.
+    ///
+    /// Only the kinds passed are seen: not one built elsewhere, in another
+    /// process or replica, nor an issuer the application trusted before
+    /// and whose principals it still holds.
+    pub fn distinct<'a>(kinds: impl IntoIterator<Item = &'a Idp>) -> Result<(), BadConfig> {
+        let mut first: Option<&Idp> = None;
+        for kind in kinds {
+            match first {
+                Some(other) if other.issuer.name() != kind.issuer.name() => {
+                    return Err(BadConfig(format!(
+                        "two plexus-idp issuers, {} and {}: an `idp:` principal names no issuer, so each could mint the other's people",
+                        other.issuer.name(),
+                        kind.issuer.name(),
+                    )));
+                }
+                Some(_) => {}
+                None => first = Some(kind),
+            }
+        }
+        Ok(())
     }
 
     /// The issuer it verifies with.

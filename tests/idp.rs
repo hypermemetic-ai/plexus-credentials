@@ -83,3 +83,15 @@ fn a_uuid_has_one_form() {
         assert!(!canonical_uuid(not), "{not:?}");
     }
 }
+
+#[test]
+fn two_plexus_idp_issuers_are_refused() {
+    let idp = |issuer: &str, audience: &str| Idp::new(issuer, audience).unwrap();
+    let (a, b) = (idp("https://id.a.example", "studio"), idp("https://id.b.example", "studio"));
+    let refused = Idp::distinct([&a, &b]).unwrap_err();
+    assert!(refused.0.contains("https://id.a.example") && refused.0.contains("https://id.b.example"), "{refused}");
+    // one issuer, for two audiences, is the same people
+    assert_eq!(Idp::distinct([&a, &idp("https://id.a.example/", "kiln")]), Ok(()));
+    assert_eq!(Idp::distinct([&a]), Ok(()));
+    assert_eq!(Idp::distinct(Vec::<&Idp>::new()), Ok(()));
+}

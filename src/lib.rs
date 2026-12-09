@@ -36,6 +36,21 @@
 //! }
 //! ```
 //!
+//! # What a kind cannot know by itself
+//!
+//! Three things are the application's to set up, and each kind's own docs
+//! say how:
+//!
+//! - **Once means once per record.** A key proof and a NIP-98 event are
+//!   good one time, and the record of those already accepted is in the
+//!   kind's memory unless the application gives it one ([`replay::Record`])
+//!   that its instances and replicas share and a restart keeps.
+//! - **A provider name is one issuer.** `oidc::Oidc::distinct` and
+//!   `idp::Idp::distinct` refuse two issuers that would share principals,
+//!   among the kinds they are shown.
+//! - **An address is one server.** A key proof or an event names where it
+//!   is for; a loopback address names every server configured with it.
+//!
 //! # Adding a kind
 //!
 //! A kind is a module behind a feature of its own: a type that implements
@@ -54,6 +69,7 @@ pub mod key;
 pub mod nostr;
 #[cfg(feature = "oidc")]
 pub mod oidc;
+pub mod replay;
 #[cfg(any(feature = "oidc", feature = "idp"))]
 pub mod rs256;
 

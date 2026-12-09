@@ -336,3 +336,208 @@ fn an_issuer_is_https_or_loopback_and_a_provider_is_a_short_name() {
         assert!(Oidc::generic("logto", "https://idp.example.com", audience).is_err(), "{audience:?}");
     }
 }
+
+#[test]
+fn two_issuers_under_one_provider_name_are_refused() {
+    let generic = |provider: &str, issuer: &str, audience: &str| Oidc::generic(provider, issuer, audience).unwrap();
+
+    // one name, two issuers: the subject `user-1` of each would be one principal
+    let (a, b) = (generic("logto", "https://a.example", AUDIENCE), generic("logto", "https://b.example", AUDIENCE));
+    let refused = Oidc::distinct([&a, &b]).unwrap_err();
+    for part in ["logto", "https://a.example", "https://b.example"] {
+        assert!(refused.0.contains(part), "{refused} names {part}");
+    }
+    // the configurations that fix the name: two Auth0 tenants, two WorkOS clients
+    let tenants = [Oidc::auth0("https://one.auth0.com/", AUDIENCE).unwrap(), Oidc::auth0("https://two.auth0.com/", AUDIENCE).unwrap()];
+    assert!(Oidc::distinct(&tenants).unwrap_err().0.contains("auth0"));
+    let clients = [Oidc::workos("client_a", None).unwrap(), Oidc::workos("client_b", None).unwrap()];
+    assert!(Oidc::distinct(&clients).is_err());
+    // wherever in the list the two are
+    let c = generic("keycloak", "https://c.example", AUDIENCE);
+    assert!(Oidc::distinct([&a, &c, &tenants[0], &b]).is_err());
+
+    // each issuer under a name of its own
+    let renamed = Oidc::over("auth0-two", plexus_credentials::rs256::Issuer::new("https://two.auth0.com/", AUDIENCE).unwrap()).unwrap();
+    assert_eq!(Oidc::distinct([&a, &c, &tenants[0], &renamed]), Ok(()));
+    // one issuer twice under one name is the same people: two audiences, or a `/` at its end
+    let again = [generic("logto", "https://a.example/", "https://other.example"), generic("logto", "https://a.example", AUDIENCE)];
+    assert_eq!(Oidc::distinct(&again), Ok(()));
+    assert_eq!(Oidc::distinct(Vec::<&Oidc>::new()), Ok(()));
+}
+
+// ── an issuer that is away ─────────────────────────────────────────────
+
+mod away {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use plexus_credentials::rs256::{Document, Fetch, Fetching, Http, Issuer};
+
+    use super::*;
+
+    /// The issuer over HTTP, until it is switched off: then every fetch
+    /// fails, after hanging for as long as it was told to.
+    struct Wire {
+        http: Http,
+        off: AtomicBool,
+        hang_ms: AtomicU64,
+        asked: AtomicUsize,
+    }
+
+    impl Wire {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { http: Http::new(), off: AtomicBool::new(false), hang_ms: AtomicU64::new(0), asked: AtomicUsize::new(0) })
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Fetch for Wire {
+        fn fetch<'a>(&'a self, url: &'a url::Url) -> Fetching<'a> {
+            Box::pin(async move {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                if self.off.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(self.hang_ms.load(Ordering::SeqCst))).await;
+                    return Err::<Document, _>("switched off".to_string());
+                }
+                self.http.fetch(url).await
+            })
+        }
+    }
+
+    /// What a hundred tokens presented at once, then a hundred one after
+    /// another, are each answered.
+    async fn two_hundred(kind: &Arc<Oidc>, token: &str, at: i64) -> Vec<Result<String, Reason>> {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let (kind, token) = (kind.clone(), token.to_string());
+            tasks.spawn(async move { kind.verify(&token, at).await.map_err(|r| r.reason) });
+        }
+        let mut answers = tasks.join_all().await;
+        for _ in 0..100 {
+            answers.push(kind.verify(token, at).await.map_err(|r| r.reason));
+        }
+        answers
+    }
+
+    #[tokio::test]
+    async fn held_keys_are_not_trusted_past_their_stated_age_and_a_hundred_tokens_cause_one_fetch() {
+        let issuer = LocalIssuer::start("k1").await;
+        let wire = Wire::new();
+        let configured = Issuer::new(&issuer.url, AUDIENCE).unwrap().fetched_by(wire.clone()).held_for(Duration::from_millis(600));
+        let kind = Arc::new(Oidc::over("logto", configured).unwrap());
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(&issuer.url, at));
+        kind.verify(&token, at).await.expect("the issuer is there");
+
+        // the issuer goes away for longer than the stated age, and the key set's time comes up
+        wire.off.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        kind.issuer().refetch_next();
+        let before = wire.asked();
+
+        let answers = two_hundred(&kind, &token, at).await;
+        assert!(answers.iter().all(|a| *a == Err(Reason::Unavailable)), "{answers:?}");
+        assert_eq!(wire.asked() - before, 1, "two hundred tokens, one fetch");
+        let refused = kind.verify(&token, at).await.unwrap_err();
+        assert!(refused.detail.contains("switched off"), "{refused}");
+
+        // the issuer is back: nothing asks it before the interval is up, unless the application says to
+        wire.off.store(false, Ordering::SeqCst);
+        assert_eq!(reason(&kind, &token, at).await, Reason::Unavailable);
+        assert_eq!(wire.asked() - before, 1);
+        kind.issuer().refetch_next();
+        kind.verify(&token, at).await.expect("fetched again");
+    }
+
+    #[tokio::test]
+    async fn an_age_shorter_than_the_key_sets_time_fetches_again_when_it_is_up() {
+        let issuer = LocalIssuer::start("k1").await;
+        let wire = Wire::new();
+        let configured = Issuer::new(&issuer.url, AUDIENCE).unwrap().fetched_by(wire.clone()).held_for(Duration::from_millis(500));
+        let kind = Oidc::over("logto", configured).unwrap();
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(&issuer.url, at));
+        kind.verify(&token, at).await.unwrap();
+        kind.verify(&token, at).await.unwrap();
+        assert_eq!(issuer.jwks_fetches(), 1);
+        // the issuer withdraws the key; the key set said to keep it an hour
+        issuer.publish(&[("k2", TestKey::Two)]);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(reason(&kind, &token, at).await, Reason::UnknownKey);
+        assert_eq!(issuer.jwks_fetches(), 2);
+        kind.verify(&mint("k2", TestKey::Two, claims(&issuer.url, at)), at).await.expect("the key published now");
+    }
+
+    #[tokio::test]
+    async fn a_key_rotated_in_is_found_by_a_token_that_did_not_wait_for_the_fetch() {
+        let issuer = LocalIssuer::start("k1").await;
+        let kind = Oidc::generic("logto", &issuer.url, AUDIENCE).unwrap();
+        let at = now();
+        kind.verify(&mint("k1", TestKey::One, claims(&issuer.url, at)), at).await.unwrap();
+        issuer.publish(&[("k1", TestKey::One), ("k2", TestKey::Two)]);
+        kind.issuer().refetch_next();
+        kind.verify(&mint("k2", TestKey::Two, claims(&issuer.url, at)), at).await.expect("found by the fetch that was due");
+        assert_eq!(issuer.jwks_fetches(), 2, "and by that one fetch");
+    }
+
+    #[tokio::test]
+    async fn an_issuer_never_reached_is_asked_once_an_interval_not_once_a_token() {
+        let issuer = LocalIssuer::start("k1").await;
+        let wire = Wire::new();
+        wire.off.store(true, Ordering::SeqCst);
+        let configured = Issuer::new(&issuer.url, AUDIENCE).unwrap().fetched_by(wire.clone()).retrying_after(Duration::from_millis(700));
+        let kind = Arc::new(Oidc::over("logto", configured).unwrap());
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(&issuer.url, at));
+        // tokens anybody can make: unsigned, naming this issuer
+        let unsigned = format!("{}.x", token.rsplit_once('.').unwrap().0);
+
+        let mut answers = two_hundred(&kind, &token, at).await;
+        answers.extend(two_hundred(&kind, &unsigned, at).await);
+        assert!(answers.iter().all(|a| *a == Err(Reason::Unavailable)), "{answers:?}");
+        assert_eq!(wire.asked(), 1, "four hundred tokens, one fetch");
+
+        // back before the interval is up: still not asked; after it: asked, and the token verifies
+        wire.off.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        kind.verify(&token, at).await.expect("fetched once the interval was up");
+        assert_eq!(wire.asked(), 3, "discovery and the key set");
+    }
+
+    #[tokio::test]
+    async fn within_their_age_held_keys_verify_and_nobody_waits_behind_a_fetch_that_hangs() {
+        let issuer = LocalIssuer::start("k1").await;
+        let wire = Wire::new();
+        let kind = Arc::new(Oidc::over("logto", Issuer::new(&issuer.url, AUDIENCE).unwrap().fetched_by(wire.clone())).unwrap());
+        let at = now();
+        let token = mint("k1", TestKey::One, claims(&issuer.url, at));
+        kind.verify(&token, at).await.unwrap();
+
+        // the issuer stops answering: a fetch hangs for three seconds before it fails
+        wire.off.store(true, Ordering::SeqCst);
+        wire.hang_ms.store(3000, Ordering::SeqCst);
+        kind.issuer().refetch_next();
+        let before = wire.asked();
+        let fetching = tokio::spawn({
+            let (kind, token) = (kind.clone(), token.clone());
+            async move { kind.verify(&token, at).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(wire.asked() - before, 1, "the one fetch is on its way");
+
+        // meanwhile every other sign-in is answered from the held keys, at once
+        for _ in 0..20 {
+            let answered = tokio::time::timeout(Duration::from_millis(500), kind.verify(&token, at)).await;
+            assert!(answered.expect("answered without waiting for the fetch").is_ok());
+        }
+        // the one that fetched is answered from them too, once its fetch has failed
+        fetching.await.unwrap().expect("the held keys still verify");
+        assert_eq!(wire.asked() - before, 1);
+        kind.verify(&token, at).await.expect("and go on verifying, inside their age");
+        assert_eq!(wire.asked() - before, 1, "the failed fetch is not tried again inside its interval");
+    }
+}

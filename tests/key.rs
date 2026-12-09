@@ -200,3 +200,96 @@ fn an_agent_id_is_1_to_64_of_its_alphabet() {
         assert_eq!(key::valid_agent(id), valid_agent_id(id), "{id:?}");
     }
 }
+
+// ── the record of proofs already accepted ──────────────────────────────
+
+mod record {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use plexus_credentials::replay::{Memory, Record, Recording};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_proof_one_instance_accepted_is_refused_by_another_sharing_its_record() {
+        let record: Arc<dyn Record> = Arc::new(Memory::new());
+        let one = Key::new([ADDRESS]).unwrap().recorded_in(record.clone());
+        let two = Key::new([ADDRESS]).unwrap().recorded_in(record.clone());
+        let proof = sign_key_proof(&SEED, ADDRESS, "worker-3", &[5; 32], AT);
+        assert!(verify(&one, &proof, AT).await.is_ok());
+        assert_eq!(reason(&two, &proof, AT + 10).await, Reason::Replayed);
+        assert_eq!(reason(&one, &proof, AT + 10).await, Reason::Replayed);
+        // and the other way about
+        let proof = sign_key_proof(&SEED, ADDRESS, "worker-3", &[6; 32], AT);
+        assert!(verify(&two, &proof, AT).await.is_ok());
+        assert_eq!(reason(&one, &proof, AT).await, Reason::Replayed);
+        // which is what sharing is for: an instance with a record of its own knows nothing of it
+        assert!(verify(&Key::new([ADDRESS]).unwrap(), &proof, AT).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_proof_is_still_refused_as_replayed_when_the_clock_steps_back() {
+        let kind = Key::new([ADDRESS]).unwrap();
+        let proof = sign_key_proof(&SEED, ADDRESS, "worker-3", &[5; 32], AT);
+        assert!(verify(&kind, &proof, AT).await.is_ok());
+        // a later time is seen, past the first proof's window
+        let later = sign_key_proof(&SEED, ADDRESS, "worker-3", &[6; 32], AT + 70);
+        assert!(verify(&kind, &later, AT + 70).await.is_ok());
+        assert_eq!(reason(&kind, &proof, AT + 70).await, Reason::Expired);
+        // and then an earlier one, inside it
+        assert_eq!(reason(&kind, &proof, AT + 50).await, Reason::Replayed);
+        assert_eq!(reason(&kind, &proof, AT - 30).await, Reason::Replayed);
+    }
+
+    /// A record that writes down what it was asked, and answers as told.
+    struct Told {
+        answer: Result<bool, String>,
+        asked: Mutex<Vec<(Vec<u8>, Duration)>>,
+    }
+
+    impl Record for Told {
+        fn first<'a>(&'a self, id: &'a [u8], keep: Duration) -> Recording<'a> {
+            self.asked.lock().unwrap().push((id.to_vec(), keep));
+            Box::pin(std::future::ready(self.answer.clone()))
+        }
+    }
+
+    fn told(answer: Result<bool, String>) -> Arc<Told> {
+        Arc::new(Told { answer, asked: Mutex::new(Vec::new()) })
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_answer_refuses_the_proof() {
+        let record = told(Err("the store is away".into()));
+        let kind = Key::new([ADDRESS]).unwrap().recorded_in(record.clone());
+        let refused = verify(&kind, &sign_key_proof(&SEED, ADDRESS, "a", &[5; 32], AT), AT).await.unwrap_err();
+        assert_eq!(refused.reason, Reason::Unavailable);
+        assert!(refused.detail.contains("the store is away"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn the_record_is_asked_once_for_a_proof_that_verifies_and_never_told_a_time() {
+        let record = told(Ok(true));
+        let kind = Key::new([ADDRESS]).unwrap().recorded_in(record.clone());
+        // refused before the record: nothing is written down for these
+        let other: String = SigningKey::from_bytes(&[10; 32]).verifying_key().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(reason(&kind, &proof_of(&SEED, |p| p["key"] = json!(other)), AT).await, Reason::Signature);
+        assert_eq!(reason(&kind, &sign_key_proof(&SEED, ADDRESS, "a", &[5; 32], AT), AT + 61).await, Reason::Expired);
+        assert!(record.asked.lock().unwrap().is_empty());
+
+        // the same proof at two times of the caller's saying is one identifier, kept the one stated time
+        let proof = sign_key_proof(&SEED, ADDRESS, "a", &[5; 32], AT);
+        verify(&kind, &proof, AT).await.unwrap();
+        verify(&kind, &proof, AT + 60).await.unwrap();
+        verify(&kind, &sign_key_proof(&SEED, ADDRESS, "a", &[6; 32], AT), AT).await.unwrap();
+        let asked = record.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[0], asked[1]);
+        assert_ne!(asked[0].0, asked[2].0);
+        assert!(asked.iter().all(|(id, keep)| id.starts_with(b"key:") && id.len() <= 70 && *keep == key::REPLAY_KEEP));
+        // long enough for the whole window, whenever in it the proof came
+        assert!(key::REPLAY_KEEP.as_secs() as i64 > key::WINDOW_PAST_SECS + key::WINDOW_FUTURE_SECS);
+    }
+}

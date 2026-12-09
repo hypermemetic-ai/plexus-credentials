@@ -15,18 +15,61 @@
 //! 60 s behind the time and 30 s ahead of it, the signature verifies
 //! strictly, and the key has not presented that nonce before.
 //!
-//! The record of proofs already accepted is this value's memory, pruned as
-//! proofs age out of the window: one process refuses a proof twice; two
-//! processes behind one address would each accept it once.
+//! # A proof is good once, as far as its record reaches
+//!
+//! A proof that verifies is written down in a [`Record`] by its key and its
+//! nonce, for [`REPLAY_KEEP`], and one already there is refused as
+//! [`Reason::Replayed`]. Unless given another, a kind keeps a record of its
+//! own in memory, and that is as far as "once" reaches: a second `Key` for
+//! the same address, a second replica behind it, or the process started
+//! again each accept the same proof once more while it is inside its window
+//! (60 to 90 s). An application that runs more than one of any of those
+//! gives them one record with [`Key::recorded_in`]: one in memory shared in
+//! the process, or a store of its own that every replica asks and a restart
+//! does not empty. [`crate::replay`] says how one is written.
+//!
+//! The record forgets by its own clock, never by the time passed to
+//! [`Kind::verify`]: a time that steps back does not bring a used proof
+//! back. A proof is kept 30 s longer than the longest it can stay inside
+//! its window, so the caller's clock may step back by that much, or run
+//! that far behind the record's, before a used proof could be in its window
+//! and out of the record.
+//!
+//! # A loopback address names every server configured with it
+//!
+//! `aud` is all that says which server a proof is for, and it is compared
+//! as text with the addresses the kind was given. `wss://app.example/ws` is
+//! one server's. `ws://127.0.0.1:4801` and `ws://localhost:4801` are not:
+//! they are that port on whatever machine the proof is presented to, so
+//! every server anywhere that is configured with the address accepts a
+//! proof made for any other one, as the key that signed it. A proof made
+//! for a development server on a laptop is good, inside its window, at a
+//! server on another machine that lists the same loopback address. No
+//! record helps: the two share none.
+//!
+//! So an application configures:
+//!
+//! - **the address clients dial from elsewhere** (`wss://<its host>/ws`),
+//!   and only that, for a server reached beyond its own machine. It does
+//!   not also list a loopback address "for local tools": a local tool dials
+//!   the public address, or a second listener that is given its own kind;
+//! - **a loopback address only for a server that listens on loopback
+//!   alone**, where whoever can present a proof is already on the machine,
+//!   and then with a port of its own, not one every checkout's development
+//!   server uses, so that a proof for one local server is not a proof for
+//!   the next one started on that port;
+//! - nothing a client chooses: never the request's `Host`, never a
+//!   wildcard. The list is what the operator wrote down.
 
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 
+use crate::replay::{Memory, Record};
 use crate::{BadConfig, Kind, Reason, Refused, Verifying};
 
 /// What a key proof starts with, as a bearer value.
@@ -40,6 +83,12 @@ pub const WINDOW_PAST_SECS: i64 = 60;
 
 /// How far ahead of the time a proof's `ts` may be, in seconds.
 pub const WINDOW_FUTURE_SECS: i64 = 30;
+
+/// How long an accepted proof is kept in the record: the longest a proof
+/// can stay inside its window after it is accepted (it may be dated
+/// [`WINDOW_FUTURE_SECS`] ahead, and is good [`WINDOW_PAST_SECS`] past its
+/// date), and 30 s more for a caller's clock that steps back.
+pub const REPLAY_KEEP: Duration = Duration::from_secs((WINDOW_PAST_SECS + WINDOW_FUTURE_SECS + 30) as u64);
 
 /// The exact bytes a key proof signs:
 /// `plexus-key-login/v1\n<aud>\n<agent>\n<nonce>\n<ts>`, with no newline
@@ -93,14 +142,21 @@ fn address_form(address: &str) -> &str {
     address.trim_end_matches('/')
 }
 
-/// A proof once accepted: its key and its nonce.
-type Used = ([u8; 32], [u8; 32]);
+/// What a proof is written down as in the record: `key:`, the 32 bytes of
+/// its key and the 32 of its nonce.
+fn record_id(key: &[u8; 32], nonce: &[u8; 32]) -> Vec<u8> {
+    let mut id = Vec::with_capacity(4 + 64);
+    id.extend_from_slice(b"key:");
+    id.extend_from_slice(key);
+    id.extend_from_slice(nonce);
+    id
+}
 
 /// The kind: key proofs for the socket addresses it was given.
 pub struct Key {
     addresses: Vec<String>,
-    /// (key, nonce) → the last second its proof is inside the window.
-    seen: Mutex<HashMap<Used, i64>>,
+    /// Where proofs already accepted are written down.
+    record: Arc<dyn Record>,
 }
 
 impl fmt::Debug for Key {
@@ -111,8 +167,12 @@ impl fmt::Debug for Key {
 
 impl Key {
     /// Proofs whose `aud` is one of `addresses`: the WebSocket URLs this
-    /// server is dialed at (`ws://127.0.0.1:<port>`, `wss://<host>/ws`).
-    /// Each is `ws://` or `wss://` and a host.
+    /// server is dialed at (`wss://<host>/ws`; `ws://127.0.0.1:<port>` for a
+    /// server on loopback alone: the module's docs say why not both). Each
+    /// is `ws://` or `wss://` and a host.
+    ///
+    /// Proofs already accepted are recorded in this value's own memory,
+    /// until [`Key::recorded_in`] names another record.
     pub fn new<I, S>(addresses: I) -> Result<Self, BadConfig>
     where
         I: IntoIterator<Item = S>,
@@ -131,7 +191,16 @@ impl Key {
                 out.push(address);
             }
         }
-        Ok(Self { addresses: out, seen: Mutex::new(HashMap::new()) })
+        Ok(Self { addresses: out, record: Arc::new(Memory::new()) })
+    }
+
+    /// The same kind, writing the proofs it accepts down in `record` and
+    /// refusing one already there, whoever wrote it. Give every `Key` that
+    /// answers for an address the same record, and a proof is good once
+    /// among them.
+    pub fn recorded_in(mut self, record: Arc<dyn Record>) -> Self {
+        self.record = record;
+        self
     }
 
     /// The addresses it accepts proofs for.
@@ -139,7 +208,9 @@ impl Key {
         &self.addresses
     }
 
-    fn check(&self, credential: &str, at: i64) -> Result<String, Refused> {
+    /// Everything a proof says, checked; the record is not asked. Answers
+    /// the key and the nonce of a proof that verifies.
+    fn check(&self, credential: &str, at: i64) -> Result<([u8; 32], [u8; 32]), Refused> {
         let bad = |why: &str| Refused::new(Reason::Malformed, format!("key proof: {why}"));
 
         let Some(encoded) = credential.trim().strip_prefix(PREFIX) else {
@@ -188,19 +259,7 @@ impl Key {
         key.verify_strict(signed.as_bytes(), &Signature::from_bytes(&sig))
             .map_err(|_| Refused::new(Reason::Signature, "key proof: the signature does not verify"))?;
 
-        {
-            let mut seen = self
-                .seen
-                .lock()
-                .map_err(|_| Refused::new(Reason::Unavailable, "key proof: the record of used proofs is unavailable"))?;
-            // A proof past the window is refused anyway: forget it then.
-            seen.retain(|_, until| *until >= at);
-            if seen.insert((key_bytes, nonce), proof.ts.saturating_add(WINDOW_PAST_SECS)).is_some() {
-                return Err(Refused::new(Reason::Replayed, "key proof: this proof was already used"));
-            }
-        }
-
-        Ok(principal(&key_bytes))
+        Ok((key_bytes, nonce))
     }
 }
 
@@ -210,6 +269,19 @@ impl Kind for Key {
     }
 
     fn verify<'a>(&'a self, credential: &'a str, at: i64) -> Verifying<'a> {
-        Box::pin(std::future::ready(self.check(credential, at)))
+        // Checked before the future is made, so a proof refused for what it
+        // says costs no allocation of one that waits.
+        let checked = self.check(credential, at);
+        Box::pin(async move {
+            let (key, nonce) = checked?;
+            match self.record.first(&record_id(&key, &nonce), REPLAY_KEEP).await {
+                Ok(true) => Ok(principal(&key)),
+                Ok(false) => Err(Refused::new(Reason::Replayed, "key proof: this proof was already used")),
+                Err(why) => Err(Refused::new(
+                    Reason::Unavailable,
+                    format!("key proof: the record of used proofs could not be asked: {why}"),
+                )),
+            }
+        })
     }
 }

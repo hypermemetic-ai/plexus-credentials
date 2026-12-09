@@ -20,11 +20,40 @@
 //! # The keys are cached
 //!
 //! The key set is kept for the `max-age` its response names, at least a
-//! minute and at most an hour. A `kid` that is not in it causes one refetch,
-//! at most once a minute for the whole value, so a key the issuer rotated in
-//! is found and a flood of unknown `kid`s costs one fetch a minute. When a
-//! refetch fails and keys are held, the held keys go on being used. Fetches
-//! are single-flight.
+//! minute and at most an hour, and fetched again when that time is up. A
+//! `kid` that is not in it causes one refetch, at most once a minute for
+//! the whole value, so a key the issuer rotated in is found and a flood of
+//! unknown `kid`s costs one fetch a minute. Fetches are single-flight.
+//!
+//! # A key the issuer withdrew
+//!
+//! An issuer that withdraws a key takes it out of its key set, and it stops
+//! verifying here at the next fetch that succeeds: within the hour at most.
+//! [`Issuer::refetch_next`] makes the next verification that fetch, for an
+//! application that is told of a withdrawal.
+//!
+//! When a fetch fails, the keys already held go on being used, so that an
+//! issuer briefly away signs nobody out, but only until they are
+//! [`HELD_KEYS_MAX_AGE`] old (two hours, counted from the last fetch that
+//! succeeded; [`Issuer::held_for`] states another age). Past that age no
+//! token verifies, and each is refused as [`Reason::Unavailable`] until a
+//! fetch succeeds. That age is therefore the longest a withdrawn key can
+//! verify, whatever happens to the issuer or to the way to it. A shorter
+//! age forgets a withdrawn key sooner and rides out a shorter outage; an
+//! age shorter than the time the key set is kept for becomes that time.
+//!
+//! # A fetch that fails
+//!
+//! A failed fetch is not tried again for [`FAILED_FETCH_INTERVAL`] (a
+//! minute; [`Issuer::retrying_after`]), however many tokens are presented
+//! meanwhile: they are answered from the held keys, inside their age, or
+//! refused as unavailable at once. A token costs a fetch only by arriving
+//! when one is due, and whether it names this issuer is read before its
+//! signature can be checked, so anybody can send one: the interval is what
+//! keeps that to one fetch. While a fetch is on its way and keys inside
+//! their age are held, other tokens are verified with them and do not wait
+//! for it; only when nothing held can be trusted do they wait, for the one
+//! fetch.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -144,6 +173,15 @@ const MIN_TTL: Duration = Duration::from_secs(60);
 /// How often an unknown `kid` may cause a refetch, for the whole value.
 const KID_MISS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How old held keys may be, counted from the last fetch that succeeded,
+/// and still verify a token while fetching them again fails. Unless
+/// [`Issuer::held_for`] states another age.
+pub const HELD_KEYS_MAX_AGE: Duration = Duration::from_secs(2 * 3600);
+
+/// How long after a fetch that failed the next one may be tried, for the
+/// whole value. Unless [`Issuer::retrying_after`] states another interval.
+pub const FAILED_FETCH_INTERVAL: Duration = Duration::from_secs(60);
+
 fn ttl_from_cache_control(cache_control: Option<&str>) -> Duration {
     let Some(cc) = cache_control else {
         return MAX_TTL;
@@ -198,6 +236,10 @@ struct Cache {
     /// When the keys were last fetched; `None` when never.
     fetched_at: Option<Instant>,
     ttl: Duration,
+    /// The application asked for a fetch at the next verification.
+    refetch: bool,
+    /// When a fetch last failed; `None` once one has succeeded since.
+    failed_at: Option<Instant>,
     /// Counts fetch attempts. A caller reads it before waiting its turn to
     /// fetch; if it moved meanwhile, somebody else fetched, and that fetch
     /// is the caller's.
@@ -206,6 +248,21 @@ struct Cache {
     last_error: Option<String>,
     /// When an unknown `kid` last caused a fetch.
     kid_miss_at: Option<Instant>,
+}
+
+impl Cache {
+    /// Whether the key set is inside the time it is kept for: the time its
+    /// response named, or the age held keys are trusted for when that is
+    /// shorter.
+    fn fresh(&self, max_age: Duration) -> bool {
+        !self.refetch && self.fetched_at.is_some_and(|t| t.elapsed() < self.ttl.min(max_age))
+    }
+
+    /// Whether the held keys may verify a token: fetched, and no older than
+    /// `max_age`.
+    fn trusted(&self, max_age: Duration) -> bool {
+        self.fetched_at.is_some_and(|t| t.elapsed() <= max_age)
+    }
 }
 
 /// What a token says, once verified.
@@ -256,6 +313,8 @@ pub struct Issuer {
     audience: String,
     audience_claim: AudienceClaim,
     fetch: Arc<dyn Fetch>,
+    held_for: Duration,
+    retry_after: Duration,
     cache: Mutex<Cache>,
     /// Held across a fetch, so fetches at the same time become one.
     flight: tokio::sync::Mutex<()>,
@@ -290,11 +349,15 @@ impl Issuer {
             audience: audience.to_string(),
             audience_claim: AudienceClaim::Aud,
             fetch: Arc::new(Http::new()),
+            held_for: HELD_KEYS_MAX_AGE,
+            retry_after: FAILED_FETCH_INTERVAL,
             cache: Mutex::new(Cache {
                 jwks_uri: None,
                 keys: HashMap::new(),
                 fetched_at: None,
                 ttl: Duration::ZERO,
+                refetch: false,
+                failed_at: None,
                 generation: 0,
                 last_error: None,
                 kid_miss_at: None,
@@ -312,6 +375,22 @@ impl Issuer {
     /// The same issuer, its documents fetched by `fetch`.
     pub fn fetched_by(mut self, fetch: Arc<dyn Fetch>) -> Self {
         self.fetch = fetch;
+        self
+    }
+
+    /// The same issuer, trusting the keys it holds for `age` from the last
+    /// fetch that succeeded, and no longer, while fetching them again
+    /// fails. [`HELD_KEYS_MAX_AGE`] unless said. This is the longest a key
+    /// the issuer withdrew can go on verifying.
+    pub fn held_for(mut self, age: Duration) -> Self {
+        self.held_for = age;
+        self
+    }
+
+    /// The same issuer, trying a fetch that failed again no sooner than
+    /// `interval` later. [`FAILED_FETCH_INTERVAL`] unless said.
+    pub fn retrying_after(mut self, interval: Duration) -> Self {
+        self.retry_after = interval;
         self
     }
 
@@ -341,11 +420,13 @@ impl Issuer {
         claims.get("iss").and_then(Value::as_str).map(|iss| iss.trim_end_matches('/')) == Some(self.name())
     }
 
-    /// Forget how fresh the keys are, so the next verification fetches them
-    /// again. Costs a fetch and weakens nothing.
+    /// Have the next verification fetch the keys again, whatever time the
+    /// key set has left and however lately a fetch failed. Costs a fetch
+    /// and weakens nothing: how old the held keys are is not forgotten.
     pub fn refetch_next(&self) {
         let mut cache = self.cache.lock().unwrap();
-        cache.fetched_at = None;
+        cache.refetch = true;
+        cache.failed_at = None;
         cache.kid_miss_at = None;
     }
 
@@ -366,23 +447,22 @@ impl Issuer {
         }
         let kid = header.kid.ok_or_else(|| bad("the header names no `kid`".into()))?;
 
-        let (stale, generation) = {
+        let (fresh, generation) = {
             let cache = self.cache.lock().unwrap();
-            (cache.fetched_at.is_none_or(|t| t.elapsed() >= cache.ttl), cache.generation)
+            (cache.fresh(self.held_for), cache.generation)
         };
-        if stale {
-            self.refresh(generation, false).await?;
+        if !fresh {
+            self.refresh(generation, false).await;
         }
-        let key = match self.key(&kid) {
+        let key = match self.key(&kid)? {
             Some(key) => key,
             None => {
-                if !stale {
-                    // The one refetch an unknown `kid` is allowed: the
-                    // issuer may have rotated a key in since the last fetch.
-                    let generation = self.cache.lock().unwrap().generation;
-                    self.refresh(generation, true).await?;
-                }
-                self.key(&kid).ok_or_else(|| {
+                // The one refetch an unknown `kid` is allowed: the issuer
+                // may have rotated a key in since the last fetch. Nothing
+                // is fetched when the keys were fetched just now, for this
+                // token or while it waited.
+                self.refresh(generation, true).await;
+                self.key(&kid)?.ok_or_else(|| {
                     Refused::new(Reason::UnknownKey, format!("token: the issuer publishes no key `{kid}`"))
                 })?
             }
@@ -443,29 +523,57 @@ impl Issuer {
         Ok(Verified { subject: claims.sub, expires: claims.exp })
     }
 
-    fn key(&self, kid: &str) -> Option<DecodingKey> {
-        self.cache.lock().unwrap().keys.get(kid).cloned()
+    /// The held key named `kid`, when the held keys may be used at all:
+    /// never fetched, or fetched longer ago than the stated age with every
+    /// fetch since failing, they verify nothing.
+    fn key(&self, kid: &str) -> Result<Option<DecodingKey>, Refused> {
+        let cache = self.cache.lock().unwrap();
+        if cache.trusted(self.held_for) {
+            return Ok(cache.keys.get(kid).cloned());
+        }
+        let why = cache.last_error.as_deref().unwrap_or("not fetched yet");
+        Err(Refused::new(
+            Reason::Unavailable,
+            match cache.fetched_at {
+                None => format!("the issuer's keys are not held: {why}"),
+                Some(_) => format!(
+                    "the issuer's keys were last fetched more than {} s ago and are not trusted: {why}",
+                    self.held_for.as_secs()
+                ),
+            },
+        ))
     }
 
-    /// Fetch the key set again. `seen` is the generation the caller read
-    /// before deciding to. A failure with keys held is no error: the held
-    /// keys stand.
-    async fn refresh(&self, seen: u64, kid_miss: bool) -> Result<(), Refused> {
-        let unavailable = |why: String| Refused::new(Reason::Unavailable, why);
-        let settled = |cache: &Cache| match (&cache.last_error, cache.keys.is_empty()) {
-            (Some(e), true) => Err(unavailable(e.clone())),
-            _ => Ok(()),
+    /// Fetch the key set again, unless somebody else did meanwhile or a
+    /// fetch is not due. `seen` is the generation the caller read before
+    /// deciding to. It answers nothing: what the keys held afterwards are
+    /// good for is [`Issuer::key`]'s to say.
+    async fn refresh(&self, seen: u64, kid_miss: bool) {
+        // With keys that can be trusted in hand, a token does not wait for
+        // a fetch somebody else is making: it is verified with them. An
+        // unknown `kid` waits, since only the fetch can settle it; and so
+        // does everybody when nothing held can be trusted.
+        let wait = kid_miss || !self.cache.lock().unwrap().trusted(self.held_for);
+        let _flight = if wait {
+            self.flight.lock().await
+        } else {
+            match self.flight.try_lock() {
+                Ok(flight) => flight,
+                Err(_) => return,
+            }
         };
-
-        let _flight = self.flight.lock().await;
         let jwks_uri = {
             let mut cache = self.cache.lock().unwrap();
             if cache.generation != seen {
-                return settled(&cache);
+                return;
+            }
+            // A fetch that failed is not tried again for every token.
+            if cache.failed_at.is_some_and(|t| t.elapsed() < self.retry_after) {
+                return;
             }
             if kid_miss {
                 if cache.kid_miss_at.is_some_and(|t| t.elapsed() < KID_MISS_REFRESH_INTERVAL) {
-                    return settled(&cache);
+                    return;
                 }
                 cache.kid_miss_at = Some(Instant::now());
             }
@@ -478,15 +586,20 @@ impl Issuer {
         match fetched {
             Ok((keys, ttl, jwks_uri)) => {
                 cache.last_error = None;
+                cache.failed_at = None;
+                cache.refetch = false;
                 cache.keys = keys;
                 cache.ttl = ttl;
                 cache.fetched_at = Some(Instant::now());
                 cache.jwks_uri = Some(jwks_uri);
-                Ok(())
             }
             Err(why) => {
-                cache.last_error = Some(why.clone());
-                if cache.keys.is_empty() { Err(unavailable(why)) } else { Ok(()) }
+                cache.last_error = Some(why);
+                cache.failed_at = Some(Instant::now());
+                if !cache.trusted(self.held_for) {
+                    // Past their age: not kept for a later day.
+                    cache.keys.clear();
+                }
             }
         }
     }

@@ -139,10 +139,10 @@ async fn an_event_for_another_method_is_refused_and_a_body_is_bound_by_its_hash(
         STANDARD.encode(event_json(&keys(), &tags, EventKind::HttpAuth, at))
     };
     let digest: String = sha2::Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(post.verify_request(&signed(Some(&digest), at), body, at).unwrap(), format!("nostr:{}", keys().public_key().to_hex()));
-    assert_eq!(post.verify_request(&signed(Some(hash), at - 1), body, at).unwrap_err().reason, Reason::Malformed);
-    assert_eq!(post.verify_request(&signed(None, at - 2), body, at).unwrap_err().reason, Reason::Malformed);
-    assert!(post.verify_request(&signed(None, at - 3), b"", at).is_ok());
+    assert_eq!(post.verify_request(&signed(Some(&digest), at), body, at).await.unwrap(), format!("nostr:{}", keys().public_key().to_hex()));
+    assert_eq!(post.verify_request(&signed(Some(hash), at - 1), body, at).await.unwrap_err().reason, Reason::Malformed);
+    assert_eq!(post.verify_request(&signed(None, at - 2), body, at).await.unwrap_err().reason, Reason::Malformed);
+    assert!(post.verify_request(&signed(None, at - 3), b"", at).await.is_ok());
 }
 
 #[tokio::test]
@@ -160,4 +160,50 @@ async fn a_value_that_is_no_nip98_event_is_another_kinds() {
 fn a_service_url_must_parse() {
     assert!(Nostr::new(["not a url"]).is_err());
     assert!(Nip98Adapter::new(["not a url"]).is_err());
+}
+
+// ── the record of events already accepted ──────────────────────────────
+
+#[tokio::test]
+async fn an_event_one_instance_accepted_is_refused_by_another_sharing_its_record() {
+    use plexus_credentials::replay::{Memory, Record};
+    let record: std::sync::Arc<dyn Record> = std::sync::Arc::new(Memory::new());
+    let one = Nostr::new([SERVICE]).unwrap().recorded_in(record.clone());
+    let two = Nostr::new([SERVICE]).unwrap().recorded_in(record.clone());
+    let at = now();
+    let credential = nip98(&keys(), SERVICE, "GET", at);
+    assert!(one.verify(&credential, at).await.is_ok());
+    assert_eq!(reason(&two, &credential, at + 10).await, Reason::Replayed);
+    assert_eq!(two.verify_request(&credential, b"", at).await.unwrap_err().reason, Reason::Replayed);
+    // an instance with a record of its own knows nothing of it
+    assert!(Nostr::new([SERVICE]).unwrap().verify(&credential, at).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_event_is_still_refused_as_replayed_when_the_clock_steps_back() {
+    let kind = Nostr::new([SERVICE]).unwrap();
+    let at = 1_791_600_000;
+    let credential = nip98(&keys(), SERVICE, "GET", at);
+    assert!(kind.verify(&credential, at).await.is_ok());
+    // a later time is seen, past everything the first event was kept for
+    let later = nip98(&keys(), SERVICE, "GET", at + 500);
+    assert!(kind.verify(&later, at + 500).await.is_ok());
+    // and then an earlier one, inside the first event's window
+    assert_eq!(reason(&kind, &credential, at + 50).await, Reason::Replayed);
+}
+
+#[tokio::test]
+async fn a_record_that_cannot_answer_refuses_the_event() {
+    use plexus_credentials::replay::{Record, Recording};
+    struct Away;
+    impl Record for Away {
+        fn first<'a>(&'a self, id: &'a [u8], keep: std::time::Duration) -> Recording<'a> {
+            assert!(id.starts_with(b"nostr:") && id.len() <= 70);
+            assert_eq!(keep, plexus_credentials::nostr::REPLAY_KEEP);
+            Box::pin(std::future::ready(Err("the store is away".to_string())))
+        }
+    }
+    let kind = Nostr::new([SERVICE]).unwrap().recorded_in(std::sync::Arc::new(Away));
+    let at = now();
+    assert_eq!(reason(&kind, &nip98(&keys(), SERVICE, "GET", at), at).await, Reason::Unavailable);
 }
