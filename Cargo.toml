@@ -19,6 +19,9 @@ oidc = ["dep:jsonwebtoken", "dep:reqwest", "dep:tokio", "dep:url", "dep:base64",
 idp = ["dep:jsonwebtoken", "dep:reqwest", "dep:tokio", "dep:url", "dep:base64", "dep:serde", "dep:serde_json"]
 # A NIP-98 event: `nostr:<hex>`.
 nostr = ["dep:nostr", "dep:base64", "dep:sha2", "dep:url"]
+# A passkey's registration and assertions (WebAuthn), over a challenge that
+# names its purpose. Not a `Kind`: `passkey::Verifier`.
+passkey = ["dep:webauthn-rs-core", "dep:webauthn-attestation-ca", "dep:serde_cbor_2", "dep:x509-parser", "dep:uuid", "dep:url", "dep:base64", "dep:sha2", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
@@ -27,10 +30,16 @@ jsonwebtoken = { version = "9", optional = true, default-features = false }
 nostr = { version = "0.45", optional = true, default-features = false, features = ["std"] }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", optional = true, features = ["derive"] }
+serde_cbor_2 = { version = "0.13", optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["sync", "rt"] }
 url = { version = "2", optional = true }
+uuid = { version = "1", optional = true, features = ["serde"] }
+# The WebAuthn checks themselves, pinned as the relay and the demo host pin them.
+webauthn-attestation-ca = { version = "=0.5.4", optional = true }
+webauthn-rs-core = { version = "=0.5.4", optional = true }
+x509-parser = { version = "0.16", optional = true }
 
 [dev-dependencies]
 # Today's adapters, for the vectors: the same credential given to both must
@@ -44,3 +53,7 @@ nostr = { version = "0.45", default-features = false, features = ["std", "os-rng
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "test-util"] }
+# A software authenticator and a synthetic attestation CA, for the passkey's
+# tests; webauthn-rs-core links openssl already.
+openssl = "0.10"
+serde_cbor_2 = "0.13"

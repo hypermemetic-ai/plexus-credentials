@@ -106,7 +106,9 @@ async fn a_kind_that_says_nothing_of_an_end_answers_none() {
     assert_eq!(kinds[0].prove("ticket.bo", 100).await.unwrap(), plexus_credentials::Proved::new("ticket:bo"));
 }
 
-const KINDS: [&str; 4] = ["idp", "key", "nostr", "oidc"];
+/// Every feature's module, the passkey's among them: it is not a [`Kind`]
+/// (a round trip, not one string presented), and is added the same way.
+const KINDS: [&str; 5] = ["idp", "key", "nostr", "oidc", "passkey"];
 
 fn source(file: &str) -> String {
     std::fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()
